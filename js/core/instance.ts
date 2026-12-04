@@ -1239,19 +1239,26 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
 	const items = opts.disks ?? [];
-	const [opened, built] = await Promise.allSettled([
-		opts.distro === undefined ? undefined : openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec),
-		buildDisks(items, platform.devices, devCtx),
-	]);
-	const distro = opened.status === "fulfilled" ? opened.value : undefined;
-	const owned = built.status === "fulfilled" ? built.value.disks.filter((d) => !items.includes(d)) : [];
-	if (distro?.owned) owned.push(distro.disk);
-	if (opened.status === "rejected" || built.status === "rejected") {
+	const owned: BlockDevice[] = [];
+	let openFailed = false;
+	const own = (disks: BlockDevice[]) => {
+		if (openFailed) void closeDisks(disks);
+		else owned.push(...disks);
+	};
+	const [distro, { disks: additional, skipped }] = await Promise.all([
+		opts.distro === undefined ? undefined : openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec).then((opened) => {
+			if (opened.owned) own([opened.disk]);
+			return opened;
+		}),
+		buildDisks(items, platform.devices, devCtx).then((built) => {
+			own(built.disks.filter((d) => !items.includes(d)));
+			return built;
+		}),
+	]).catch(async (error: unknown) => {
+		openFailed = true;
 		await closeDisks(owned);
-		if (opened.status === "rejected") throw opened.reason;
-		if (built.status === "rejected") throw built.reason;
-	}
-	const { disks: additional, skipped } = built.value;
+		throw error;
+	});
 	const disks = distro ? [distro.disk, ...additional] : additional;
 	if (disks.length > MAX_BLOCK_DEVICES) {
 		await closeDisks(owned);

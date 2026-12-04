@@ -95,6 +95,7 @@ export interface DistroInfo {
 
 const SB = 1024, HEAD = 65536;
 const DIGEST_CHUNK = 4 * 1024 * 1024;
+const DIGEST_TIMEOUT_MS = 10000;
 const EROFS_MAGIC = 0xe0f5e1e2, EXT4_MAGIC = 0xef53;
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -189,14 +190,22 @@ export class DistroDisk implements BlockDevice {
 	/** Hash every byte without keeping a second copy of the image in memory. */
 	verifySnapshotContent(): Promise<string | undefined> {
 		if (this.#checking) return this.#checking;
-		const checking = this.#hashSnapshotContent();
-		this.#checking = checking;
-		const clear = () => { this.#checking = null; };
-		void checking.then(clear, clear);
-		return checking;
+		const abort = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				const error = new Error("reading the distro for its snapshot digest timed out");
+				abort.abort(error);
+				reject(error);
+			}, DIGEST_TIMEOUT_MS);
+		});
+		return this.#checking = Promise.race([this.#hashSnapshotContent(abort.signal), deadline]).finally(() => {
+			clearTimeout(timer);
+			this.#checking = null;
+		});
 	}
 
-	async #hashSnapshotContent(): Promise<string | undefined> {
+	async #hashSnapshotContent(signal: AbortSignal): Promise<string | undefined> {
 		const subtle = globalThis.crypto?.subtle;
 		if (!subtle) return undefined;
 		const stamp = stampOf(this.inner)?.stamp;
@@ -204,11 +213,14 @@ export class DistroDisk implements BlockDevice {
 		const parts = new Uint8Array(Math.ceil(this.size / DIGEST_CHUNK) * 32);
 		const buffer = new Uint8Array(Math.min(this.size, DIGEST_CHUNK));
 		for (let off = 0; off < this.size; off += DIGEST_CHUNK) {
+			signal.throwIfAborted();
 			const chunk = buffer.subarray(0, Math.min(buffer.length, this.size - off));
 			await this.read(off, [chunk]);
+			signal.throwIfAborted();
 			parts.set(new Uint8Array(await subtle.digest("SHA-256", chunk)), off / DIGEST_CHUNK * 32);
 		}
 		const value = `sha256-chunks-4m:${hex(new Uint8Array(await subtle.digest("SHA-256", parts)))}`;
+		signal.throwIfAborted();
 		if (stampOf(this.inner)?.stamp !== stamp) throw new Error("the distro changed while it was being checked");
 		this.#digest = { stamp, value };
 		return value;
@@ -217,8 +229,8 @@ export class DistroDisk implements BlockDevice {
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
 		const state = this.snapshotState();
 		const done = this.verifySnapshotContent().then((digest) => { state.contentDigest = digest; }, () => {
-			// A disk reachable only through cached ranges can still resume from
-			// its original source and validator.
+			// A portable digest is optional when saving. Keep the original
+			// source's identity and stamp if the image cannot be read in time.
 		});
 		return { state, done };
 	}

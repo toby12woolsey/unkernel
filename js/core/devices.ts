@@ -235,13 +235,21 @@ export async function closeDisks(disks: BlockDevice[]): Promise<void> {
  */
 export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
 	ctx: Omit<DeviceContext, "index">): Promise<{ disks: BlockDevice[]; skipped: SkippedDisk[] }> {
-	type Built = { disk: BlockDevice; owned: boolean } | { skipped: SkippedDisk };
+	type Built = { disk: BlockDevice } | { skipped: SkippedDisk };
+	const owned = new Set<BlockDevice>();
+	let failed: { error: unknown } | undefined;
 	async function build(item: DiskSpec, index: number): Promise<Built> {
+		if (failed) throw failed.error;
 		const make = registry?.disks[item.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
 		try {
 			checkVersion(item, "disk kind");
 			if (!make) throw new BootError("support", `disk kind "${item.kind}" is not available on this platform`);
-			return { disk: await make(item, { ...ctx, index }), owned: true };
+			const disk = await make(item, { ...ctx, index });
+			if (!items.includes(disk) && !owned.has(disk)) {
+				owned.add(disk);
+				if (failed) void closeDisks([disk]);
+			}
+			return { disk };
 		} catch (e) {
 			const reason = (e as Error)?.message ?? String(e);
 			if (!item.optional) throw e instanceof BootError ? e : new BootError("boot", `disk ${index} (${item.kind}): ${reason}`, { cause: e });
@@ -250,25 +258,21 @@ export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, r
 		}
 	}
 	let previous: Promise<unknown> = Promise.resolve();
-	const results = await Promise.allSettled(items.map((item, index): Promise<Built> => {
-		if (!isDiskSpec(item)) return Promise.resolve({ disk: item, owned: false });
+	const results = await Promise.all(items.map((item, index): Promise<Built> => {
+		if (!isDiskSpec(item)) return Promise.resolve({ disk: item });
 		if (item.kind === "http" && (!item.persist || item.readOnly)) return build(item, index);
 		const next = previous.then(() => build(item, index));
 		previous = next;
 		return next;
-	}));
-	const disks: BlockDevice[] = [], skipped: SkippedDisk[] = [], owned: BlockDevice[] = [];
-	for (const r of results) if (r.status === "fulfilled") {
-		if ("skipped" in r.value) skipped.push(r.value.skipped);
-		else {
-			disks.push(r.value.disk);
-			if (r.value.owned) owned.push(r.value.disk);
-		}
-	}
-	const failed = results.find((r) => r.status === "rejected");
-	if (failed?.status === "rejected") {
-		await closeDisks(owned.filter((d) => !items.includes(d)));
-		throw failed.reason;
+	})).catch(async (error: unknown) => {
+		failed = { error };
+		await closeDisks([...owned]);
+		throw error;
+	});
+	const disks: BlockDevice[] = [], skipped: SkippedDisk[] = [];
+	for (const r of results) {
+		if ("skipped" in r) skipped.push(r.skipped);
+		else disks.push(r.disk);
 	}
 	return { disks, skipped };
 }

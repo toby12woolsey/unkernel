@@ -284,6 +284,8 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 		const contentMatch = d instanceof DistroDisk && s.contentDigest && now.contentDigest && now.contentDigest === s.contentDigest;
 		if (d instanceof DistroDisk && s.contentDigest && now.contentDigest && !contentMatch)
 			return `disk ${diskName(i)} (${now.name}) has different distro contents from the snapshot`;
+		if (d instanceof DistroDisk && s.contentDigest && !now.contentDigest && s.stamp === undefined && now.stamp === undefined)
+			return `disk ${diskName(i)} (${now.name}) could not verify the distro contents`;
 		if (!contentMatch && (now.stamp ?? "") !== (s.stamp ?? ""))
 			return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
 	}
@@ -297,7 +299,9 @@ export async function verifySnapshotDisks(saved: DiskSnapshotState[], disks: Blo
 		if (!(disk instanceof DistroDisk) || !s?.contentDigest) continue;
 		const now = disk.snapshotState();
 		if (now.identity !== s.identity || now.contentDigest || now.stamp !== undefined && now.stamp === s.stamp) continue;
-		try { await disk.verifySnapshotContent(); } catch (e) {
+		try {
+			if (!await disk.verifySnapshotContent()) throw new Error("SHA-256 is unavailable");
+		} catch (e) {
 			throw new Error(`disk ${diskName(i)} (${now.name}) could not verify the distro contents: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 	}

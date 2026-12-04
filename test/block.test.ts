@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { BlockHost, CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { buildDisks } from "../js/core/devices.ts";
 import { DistroDisk } from "../js/core/distro.ts";
 import { snapshotDiskMismatch, verifySnapshotDisks } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
@@ -461,6 +462,96 @@ test("a snapshot accepts identical read-only distro bytes at a new location", as
 	const changed = image.slice();
 	changed[90 * 1024] = 1;
 	assert.match((await verifySnapshotDisks([state], [await open(changed, "updated HTTP stamp")]))!, /different distro contents/);
+});
+
+test("a stalled distro read cannot keep a checkpoint or cleanup waiting", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const image = new Uint8Array(128 * 1024);
+	new DataView(image.buffer).setUint32(1024, 0xe0f5e1e2, true);
+	image.set(new TextEncoder().encode("kwroot"), 1024 + 64);
+	const range = deferred();
+	const stamp = { name: "image", gen: 0, identity: "unchanged" };
+	let closed = false;
+	const disk = await DistroDisk.open({
+		size: image.length,
+		read(_off, [view]) {
+			if (view!.length > 65536) return range.promise.then(() => view!.set(image));
+			view!.set(image.subarray(0, view!.length));
+		},
+		write() { throw new Error("read-only"); },
+		snapshotState: () => stamp,
+		close() { closed = true; },
+	});
+	const { state, done } = disk.snapshotSeal();
+	const closing = disk.close();
+	t.mock.timers.runAll();
+	try {
+		assert.equal(await Promise.race([
+			Promise.all([done, closing]).then(() => true),
+			new Promise<boolean>((r) => setImmediate(() => r(false))),
+		]), true);
+		assert.equal(closed, true);
+		assert.equal(state.stamp, stamp.identity);
+		assert.equal(state.contentDigest, undefined);
+	} finally {
+		range.resolve();
+		await Promise.all([done, closing]);
+	}
+	assert.equal(disk.snapshotState().contentDigest, undefined, "a late read cannot change the sealed disk's state");
+});
+
+test("a required disk failure is reported before a slow factory returns", async () => {
+	const slow = deferred<BlockDevice>();
+	let closed = 0, callerClosed = 0;
+	const owned = { size: B, read() {}, write() {}, close() { closed++; } };
+	const caller = { ...owned, close() { callerClosed++; } };
+	const module = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+	const disk = (name: string) => ({ kind: "http" as const, url: `https://example.invalid/${name}` });
+	const result = buildDisks([disk("slow"), caller, disk("missing")], {
+		disks: { http: (_spec, { index }) => {
+			if (index === 2) throw new Error("disk unavailable");
+			return slow.promise;
+		} },
+		backends: {},
+	}, { module, log() {}, onDiskError() {} });
+	let failure: unknown;
+	const done = result.then(() => assert.fail("opening succeeded"), (e: unknown) => { failure = e; });
+	try {
+		await new Promise<void>((r) => setImmediate(r));
+		assert.match(String(failure), /disk unavailable/);
+	} finally {
+		slow.resolve(owned);
+		await done;
+	}
+	await new Promise<void>((r) => setImmediate(r));
+	assert.equal(closed, 1);
+	assert.equal(callerClosed, 0);
+});
+
+test("FileDisk: close waits for queued I/O and refuses access as soon as it starts", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kw-file-close-"));
+	const file = path.join(dir, "disk.img");
+	fs.writeFileSync(file, new Uint8Array(B));
+	const disk = new FileDisk(file);
+	const pending = deferred<() => void>();
+	t.mock.method(fs, "fdatasync", (_fd: number, finish: (error: NodeJS.ErrnoException | null) => void) => {
+		pending.resolve(() => finish(null));
+	});
+	const flush = disk.flush();
+	const closing = disk.close();
+	try {
+		assert.equal(disk.close(), closing);
+		assert.doesNotThrow(() => fs.fstatSync(disk.fd));
+		assert.throws(() => disk.read(0, [new Uint8Array(B)]), /closed/);
+		assert.throws(() => disk.write(0, [new Uint8Array(B)]), /closed/);
+		assert.throws(() => disk.snapshotSeal(), /closed/);
+		assert.equal(fs.existsSync(disk.sidecar), false);
+	} finally {
+		(await pending.promise)();
+		await Promise.all([flush, closing]);
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+	assert.throws(() => fs.fstatSync(disk.fd), /EBADF/);
 });
 
 test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse", async () => {

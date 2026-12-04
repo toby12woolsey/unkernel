@@ -29,9 +29,10 @@ export async function ubuntuApt(request: Request, url = new URL(request.url)): P
 		const value = request.headers.get(name);
 		if (value !== null) headers.set(name, value);
 	}
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), 60000);
 	try {
-		const deadline = AbortSignal.timeout(60000);
-		const result = await fetch(upstream, { method: request.method, headers, redirect: "error", signal: AbortSignal.any([request.signal, deadline]) });
+		const result = await fetch(upstream, { method: request.method, headers, redirect: "error", signal: AbortSignal.any([request.signal, deadline.signal]) });
 		const out = new Headers();
 		for (const name of responseHeaders) {
 			const value = result.headers.get(name);
@@ -41,6 +42,9 @@ export async function ubuntuApt(request: Request, url = new URL(request.url)): P
 		return new Response(result.body, { status: result.status, headers: out });
 	} catch {
 		return new Response(null, { status: 502 });
+	} finally {
+		// Package bodies can take longer than the wait for response headers.
+		clearTimeout(timer);
 	}
 }
 

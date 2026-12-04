@@ -49,6 +49,7 @@ import { findChrome, opt, openPage as open, sleep, startServer } from "./lib.mjs
 
 const shots = opt("shots", path.join(process.env.TMPDIR ?? tmpdir(), "unkernel-shots"));
 const only = opt("only", "desktop,mobile,nojspi,fetch404,modfail,lowmem").split(",");
+const defaultDistro = process.env.KW_DEFAULT_DISTRO || "debian";
 mkdirSync(shots, { recursive: true });
 
 function lanIp() {
@@ -146,7 +147,9 @@ const scenarios = {
 		const k = await page.evaluate("KW.config.kernelUrl");
 		if (!/\/unkernel(?!-smp)[^/]*\.wasm(\.gz)?$/.test(k)) throw new Error(`the kernel is not the base bundle unkernel.wasm: ${k}`);
 		const distro = await page.evaluate("KW.config.distro?.url ?? ''");
-		if (!/^(\/distros\/|https:\/\/\S+\/)debian(-[0-9a-f]{16})?\.erofs$/.test(distro)) throw new Error(`the default distro is not the debian image: ${distro}`);
+		const distroFile = new URL(distro, `http://127.0.0.1:${port}`).pathname.split("/").at(-1);
+		const imageName = distroFile?.match(/^([a-z0-9]+)(-[0-9a-f]{16})?\.erofs$/)?.[1];
+		if (imageName !== defaultDistro) throw new Error(`expected the default ${defaultDistro} image, got ${distro}`);
 		console.log(`  kernel ${k}, distro ${distro}`);
 		// kwemu's JIT tier works here too (lowered kernel, page main thread): hot code gets compiled.
 		await page.evaluate(`globalThis.kernel.sendInput(${JSON.stringify("head -c 4000000 /dev/zero | sha256sum | cut -c1-16; echo jit-$((6*7))\r")})`);
@@ -236,7 +239,7 @@ const scenarios = {
 		const home = new URLSearchParams(opts.before);
 		if (JSON.stringify(opts.before) !== JSON.stringify(opts.reset) || [...home.keys()].some((k) => k !== "worker" && k !== "cpus") || !opts.wispShown || !opts.wispHidden || opts.label !== "Reboot to apply"
 			|| q.get("mem") !== "64" || q.get("wisp") !== "wss://a.example/,wss://b.example/" || q.get("jit") !== "0" || q.get("verbose") !== "1"
-			|| q.get("append") !== "console=hvc0 rdinit=/bin/sh" || q.get("data") !== "0" || q.get("root") !== "initramfs" || q.get("worker") !== (opts.workerDefault ? null : "1") || q.get("cpus") !== (opts.cpus && opts.cpuNext !== 2 ? "2" : null) || opts.distroDefault !== "opt-distro-debian" || q.get("distro") !== "none" || opts.off.wisp !== "0"
+			|| q.get("append") !== "console=hvc0 rdinit=/bin/sh" || q.get("data") !== "0" || q.get("root") !== "initramfs" || q.get("worker") !== (opts.workerDefault ? null : "1") || q.get("cpus") !== (opts.cpus && opts.cpuNext !== 2 ? "2" : null) || opts.distroDefault !== `opt-distro-${defaultDistro}` || q.get("distro") !== "none" || opts.off.wisp !== "0"
 			|| opts.autoDefault !== "opt-autosuspend-0" || q.get("autosuspend") !== "30" || q.get("askleave") !== "0" || q.get("gl") !== "1" || q.get("tailscale") !== "1" || JSON.stringify(opts.all).includes("tskey-auth-test"))
 			throw new Error(`options do not map to the settings: ${JSON.stringify(opts)}`);
 		console.log(`  options -> ${q}`);

@@ -61,6 +61,7 @@ export class FileDisk implements BlockDevice {
 	#sealed = true;
 	#flushTail: Promise<void> | null = null;
 	#closed = false;
+	#closing?: Promise<void>;
 
 	constructor(path: string, { readOnly = false }: { readOnly?: boolean } = {}) {
 		this.path = path;
@@ -95,7 +96,12 @@ export class FileDisk implements BlockDevice {
 		}
 	}
 
+	#checkOpen(): void {
+		if (this.#closed) throw new Error("disk is closed");
+	}
+
 	snapshotState(): DiskSnapshotState {
+		this.#checkOpen();
 		const stamp = fileStamp(this.fd);
 		if (this.readOnly) return { name: this.path, identity: `file-ro size=${this.size}`, gen: 0, stamp };
 		return { name: this.path, identity: `file uid=${this.uid ?? "-"} size=${this.size}`, gen: this.gen, stamp };
@@ -103,6 +109,7 @@ export class FileDisk implements BlockDevice {
 
 	/** Sync the image, store the generation in the sidecar (created now if needed). */
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
+		this.#checkOpen();
 		if (this.readOnly) return { state: this.snapshotState(), done: Promise.resolve() };
 		this.uid ??= randomBytes(16).toString("hex");
 		this.#writeSidecar();
@@ -123,6 +130,7 @@ export class FileDisk implements BlockDevice {
 	}
 
 	read(off: number, views: Uint8Array[]): void {
+		this.#checkOpen();
 		for (const v of views) {
 			const done = readAt(this.fd, v, off);
 			if (done < v.length) v.fill(0, done);
@@ -131,6 +139,7 @@ export class FileDisk implements BlockDevice {
 	}
 
 	write(off: number, views: Uint8Array[]): void {
+		this.#checkOpen();
 		if (this.#sealed) {
 			// A new generation, durable before the data it covers.
 			this.#sealed = false;
@@ -162,9 +171,9 @@ export class FileDisk implements BlockDevice {
 	}
 
 	close(): void | Promise<void> {
-		if (this.#closed) return;
+		if (this.#closed) return this.#closing;
 		this.#closed = true;
-		if (this.#flushTail) return this.#flushTail.then(() => fs.closeSync(this.fd));
+		if (this.#flushTail) return this.#closing = this.#flushTail.then(() => fs.closeSync(this.fd));
 		fs.closeSync(this.fd);
 	}
 }
