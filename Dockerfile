@@ -32,6 +32,15 @@ RUN set -eu; \
     fetch "$KW_BUNDLE_URL" vendor/build/bundle/unkernel.wasm "$KW_BUNDLE_SHA256"; \
     fetch "$release/alpine.erofs" vendor/build/distro/alpine.erofs 2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395; \
     fetch "$release/debian.erofs" vendor/build/distro/debian.erofs 3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450; \
+    fetch "$release/distros.json" /tmp/released-distros.json a9040dbdb94399e183118b2d789edbca8082f53ff76bc264d099df0978319bf5; \
+    node --input-type=module -e ' \
+      import { readFileSync, writeFileSync } from "node:fs"; \
+      const release = JSON.parse(readFileSync("/tmp/released-distros.json", "utf8")); \
+      for (const name of ["alpine", "debian"]) { \
+        const entry = release.distros.find(d => d.name === name && d.file === `${name}.erofs`); \
+        if (!entry?.image) throw new Error(`Missing released image id for ${name}`); \
+        writeFileSync(`vendor/build/distro/${name}.id`, `${entry.image}\n`); \
+      }'; \
     fetch "$release/virgl.mjs" vendor/build/gl-wasm/virgl.mjs ab244c6bbd34b22a36a3042b01acb92412d109ef7f6ca61c41abc1b2d8276115; \
     fetch "$release/virgl.wasm" vendor/build/gl-wasm/virgl.wasm 8d0fa5ff9ac7c9360f82fd3d88b530e2d9510076d0d6fef0a7ff2cb344d35979; \
     fetch "$release/kwvk-naga.wasm" vendor/build/vk/kwvk-naga.wasm 03231fb0ca6ce2214b9152739e6589c7713c6c2dba1f1226d0fb974ca8731f63; \
