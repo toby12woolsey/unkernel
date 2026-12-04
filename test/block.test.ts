@@ -532,7 +532,7 @@ test("a required disk failure is reported before a slow factory returns", async 
 	assert.equal(callerClosed, 0);
 });
 
-test("FileDisk: close waits for queued I/O and refuses access as soon as it starts", async (t) => {
+test("FileDisk: close waits for a snapshot flush and refuses access as soon as it starts", async (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kw-file-close-"));
 	const file = path.join(dir, "disk.img");
 	fs.writeFileSync(file, new Uint8Array(B));
@@ -541,18 +541,18 @@ test("FileDisk: close waits for queued I/O and refuses access as soon as it star
 	t.mock.method(fs, "fdatasync", (_fd: number, finish: (error: NodeJS.ErrnoException | null) => void) => {
 		pending.resolve(() => finish(null));
 	});
-	const flush = disk.flush();
+	const { done } = disk.snapshotSeal();
 	const closing = disk.close();
 	try {
+		assert.equal(disk.flushSeq, 0, "a host snapshot flush does not confirm a guest sync");
 		assert.equal(disk.close(), closing);
 		assert.doesNotThrow(() => fs.fstatSync(disk.fd));
 		assert.throws(() => disk.read(0, [new Uint8Array(B)]), /closed/);
 		assert.throws(() => disk.write(0, [new Uint8Array(B)]), /closed/);
 		assert.throws(() => disk.snapshotSeal(), /closed/);
-		assert.equal(fs.existsSync(disk.sidecar), false);
 	} finally {
 		(await pending.promise)();
-		await Promise.all([flush, closing]);
+		await Promise.all([done, closing]);
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 	assert.throws(() => fs.fstatSync(disk.fd), /EBADF/);
@@ -578,7 +578,8 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 			d.write(B, [fill(3)]);
 			const mark = d.flushSeq;
 			const synced = d.whenFlushed(mark);
-			await d.flush();
+			d.flush();
+			assert.equal(d.flushes.flushedSeq, mark + 1, "guest flush completes before returning");
 			await synced;
 			assert.equal(d.flushSeq, mark + 1);
 		} finally {

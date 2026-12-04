@@ -59,7 +59,7 @@ export class FileDisk implements BlockDevice {
 	gen = 0;
 	uid?: string;
 	#sealed = true;
-	#flushTail: Promise<void> | null = null;
+	#snapshotFlushTail: Promise<void> | null = null;
 	#closed = false;
 	#closing?: Promise<void>;
 
@@ -114,7 +114,7 @@ export class FileDisk implements BlockDevice {
 		this.uid ??= randomBytes(16).toString("hex");
 		this.#writeSidecar();
 		this.#sealed = true;
-		return { state: this.snapshotState(), done: this.flush() };
+		return { state: this.snapshotState(), done: this.#flushSnapshot() };
 	}
 
 	get flushSeq(): number {
@@ -126,7 +126,7 @@ export class FileDisk implements BlockDevice {
 	}
 
 	get saving(): Promise<void> | null {
-		return this.#flushTail;
+		return this.#snapshotFlushTail;
 	}
 
 	read(off: number, views: Uint8Array[]): void {
@@ -152,28 +152,35 @@ export class FileDisk implements BlockDevice {
 		}
 	}
 
-	flush(): Promise<void> {
-		if (this.#closed) return Promise.reject(new Error("disk is closed"));
-		if (this.readOnly) return Promise.resolve();
+	flush(): void {
+		this.#checkOpen();
+		if (this.readOnly) return;
+		// Complete this request in the guest's current turn. With an async
+		// completion, sync() can see ext4's preflush before the guest has
+		// been able to submit its journal commit.
 		const seq = this.flushes.begin();
+		fs.fdatasyncSync(this.fd);
+		this.flushes.done(seq);
+	}
+
+	#flushSnapshot(): Promise<void> {
 		const sync = () => new Promise<void>((resolve, reject) => {
 			fs.fdatasync(this.fd, (error) => {
 				if (error) { reject(error); return; }
-				this.flushes.done(seq);
 				resolve();
 			});
 		});
-		const done = this.#flushTail ? this.#flushTail.then(sync) : sync();
+		const done = this.#snapshotFlushTail ? this.#snapshotFlushTail.then(sync) : sync();
 		const tail = done.then(() => {}, () => {});
-		this.#flushTail = tail;
-		void tail.then(() => { if (this.#flushTail === tail) this.#flushTail = null; });
+		this.#snapshotFlushTail = tail;
+		void tail.then(() => { if (this.#snapshotFlushTail === tail) this.#snapshotFlushTail = null; });
 		return done;
 	}
 
 	close(): void | Promise<void> {
 		if (this.#closed) return this.#closing;
 		this.#closed = true;
-		if (this.#flushTail) return this.#closing = this.#flushTail.then(() => fs.closeSync(this.fd));
+		if (this.#snapshotFlushTail) return this.#closing = this.#snapshotFlushTail.then(() => fs.closeSync(this.fd));
 		fs.closeSync(this.fd);
 	}
 }

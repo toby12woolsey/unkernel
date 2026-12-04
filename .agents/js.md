@@ -2037,9 +2037,10 @@ parts that are easy to get wrong.
 ## Disks (`js/core/block.ts`)
 
 - `BlockHost` serves kwblk. Backends: `FileDisk` (`js/node/disk.ts`,
-  `readSync`/`writeSync` straight into kernel memory, flush =
-  `fdatasync`, no discard), `OpfsDisk` (`js/core/opfs-disk.ts` over a
-  small directory interface, `OpfsDiskDir`; OPFS in `js/web/opfs.ts`, a
+  `readSync`/`writeSync` straight into kernel memory, synchronous guest
+  flushes, asynchronous snapshot saves, no discard), `OpfsDisk`
+  (`js/core/opfs-disk.ts` over a small directory interface, `OpfsDiskDir`;
+  OPFS in `js/web/opfs.ts`, a
   dedicated worker only: synchronous handles), a disk in 8 MiB extent files
   with a two-slot header, no write cache, flush = `flush()` of each extent
   written since the last, discard deletes a whole extent; data-disk.md,
