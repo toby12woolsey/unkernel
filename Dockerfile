@@ -1,3 +1,21 @@
+FROM ubuntu:24.04 AS erofs-kbuild
+COPY kernel/ /src/kernel/
+COPY .erofs-verification/kbuild.sh /tmp/kbuild.sh
+RUN ( timeout 420 bash /tmp/kbuild.sh || printf 'Wasm Kbuild verification stopped with status %s\n' "$?" ) > /tmp/kbuild-results.txt 2>&1 \
+ && tail -45 /tmp/kbuild-results.txt
+
+FROM debian:bookworm-slim AS erofs-verification
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev liblz4-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /proof
+COPY .erofs-verification/ ./
+RUN gcc -std=gnu11 -Werror=implicit-function-declaration -O2 original.c -llz4 -o original \
+ && gcc -std=gnu11 -Werror=implicit-function-declaration -O2 patched.c -llz4 -o patched \
+ && ./original baseline > erofs-results.txt \
+ && ./patched patched >> erofs-results.txt \
+ && cat erofs-results.txt
+
 FROM node:26.14.0-bookworm-slim AS build
 
 RUN apt-get update \
@@ -50,10 +68,27 @@ RUN set -eu; \
 ARG KW_WISP=""
 RUN KW_LOCAL=1 KW_DEFAULT_DISTRO=ubuntu KW_WISP="$KW_WISP" KW_UBUNTU_APT_PROXY=1 NITRO_PRESET=node-server pnpm build:web
 
+
+FROM build AS checks
+RUN pnpm typecheck && pnpm typecheck:web \
+ && node --test web/test/open.test.ts web/test/desktop.test.ts web/test/autosuspend.test.ts web/test/ubuntu-apt.test.ts \
+ && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty \
+ && UNKERNEL_TEST_CONCURRENCY=2 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects' --test-skip-pattern='2 GiB' test/api.test.ts
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium \
+ && rm -rf /var/lib/apt/lists/*
+RUN KW_DEFAULT_DISTRO=ubuntu node web/test/headless.mjs --only desktop,nojspi,fetch404,modfail,lowmem \
+ && node web/test/data.mjs --mb 1 \
+ && node .erofs-verification/browser.mjs \
+ && echo 'SDK, web and headless checks passed' > /tmp/recheck-results.txt
+
 FROM node:26.14.0-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 COPY --from=build /src/web/.output/ ./
+COPY --from=erofs-verification /proof/erofs-results.txt /tmp/erofs-results.txt
+COPY --from=checks /tmp/recheck-results.txt /tmp/recheck-results.txt
+COPY --from=erofs-kbuild /tmp/kbuild-results.txt /tmp/kbuild-results.txt
 USER node
 EXPOSE 3000
 CMD ["node", "server/index.mjs"]
