@@ -1,0 +1,72 @@
+name: Verify the Ubuntu LTS guest
+on:
+  push:
+    branches: [verify-ubuntu-26-04-lts]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - name: Prepare the matching released kernel bundle
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends patch zstd
+          mkdir -p vendor/build/bundle
+          curl -fSL --retry 3 https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/unkernel.wasm -o vendor/build/bundle/unkernel.wasm
+          pnpm install --frozen-lockfile
+      - name: Build and test the Ubuntu guest
+        env:
+          KW_DISTRO_FORMATS: erofs
+        run: |
+          guest/build.sh distro ubuntu
+          pnpm test:distro
+      - name: Boot through the CLI and update APT
+        run: |
+          node js/cli.ts --distro ubuntu --timeout 90 --input '{10}. /etc/os-release; printf "boot-%s-%s\n" "$ID" "$VERSION_ID"\n{5}poweroff\n' </dev/null | tee "$RUNNER_TEMP/ubuntu-cli.log"
+          grep -q 'boot-ubuntu-26\.04' "$RUNNER_TEMP/ubuntu-cli.log"
+          node guest/tools/vm-run.ts vendor/build/bundle/unkernel.wasm vendor/build/distro/ubuntu.erofs --net --mem 1024 --timeout 600 'apt-get -o APT::Update::Error-Mode=any update'
+      - name: Boot and reset Ubuntu in Chromium
+        run: |
+          export CHROME="$(command -v google-chrome || command -v chromium)"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { mkdtempSync, rmSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import path from "node:path";
+          import { openPage, startServer } from "./web/test/lib.mjs";
+          const shots = mkdtempSync(path.join(tmpdir(), "unkernel-ubuntu-chrome-"));
+          const port = 18223;
+          const server = await startServer({ port, dev: true });
+          const page = await openPage("ubuntu", { shots });
+          const url = `http://127.0.0.1:${port}/?distro=ubuntu&data=0&net=0`;
+          try {
+            await page.goto(url);
+            await page.waitFor("globalThis.KW?.ready && KW.config.guest === 'ubuntu'", "Ubuntu kernel", 120000);
+            const first = await page.evaluate(`(async () => {
+              const vm = await KW.ready();
+              const result = await vm.exec("sh", ["-c", ". /etc/os-release; echo $ID:$VERSION_ID; touch /tmp/ubuntu-smoke"]);
+              return { code: result.exitCode, name: result.stdout.trim() };
+            })()`);
+            assert.deepEqual(first, { code: 0, name: "ubuntu:26.04" });
+            await page.goto(url);
+            await page.waitFor("globalThis.KW?.ready && KW.config.guest === 'ubuntu'", "fresh Ubuntu kernel", 120000);
+            assert.equal(await page.evaluate(`(async () => (await (await KW.ready()).exec("sh", ["-c", "test ! -e /tmp/ubuntu-smoke"])).exitCode)()`), 0);
+          } finally {
+            await page.close();
+            await server.kill();
+            rmSync(shots, { recursive: true, force: true });
+          }
+          JS
