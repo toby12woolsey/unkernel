@@ -59,7 +59,7 @@ node "$guest/tools/vm-run.ts" "$base_bundle" "$distro_out/$gen.erofs" --net --me
 	}
 	touch /tmp/kw-stamp
 	apt_snapshot -o APT::Update::Error-Mode=any update
-	apt_snapshot -y --no-install-recommends install ca-certificates libatomic1 sudo-rs
+	apt_snapshot -y --no-install-recommends install ca-certificates curl libatomic1 sudo-rs zstd
 	test -x /usr/bin/sudo
 	cd /run/kw-lower/kw/tmp/upper
 	find . -mindepth 1 -cnewer /tmp/kw-stamp -type c | sort > /tmp/kw-removed

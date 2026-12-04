@@ -111,6 +111,7 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 				assert.equal(await sh(vm, "id -un"), "user");
 				assert.equal(await sh(vm, "sudo -n id -u"), "0");
 				assert.match(await sh(vm, "apt-get --version"), /^apt [0-9]/);
+				await sh(vm, "curl --version >/dev/null && zstd --version >/dev/null");
 				await sh(vm, "touch ~/ubuntu-session");
 				await poweroff(vm);
 
@@ -335,7 +336,7 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 			vm.write("\necho \"con-$(id -un)-$(pwd)-$((6*7))\"\n");
 			for (let i = 0; i < 600 && !/con-\w+-\S+-42/.test(out); i++) await new Promise((r) => setTimeout(r, 100));
 			assert.match(out, new RegExp(`con-user-${HOME}-42`));
-			vm.write("\ngrep SigIgn /proc/self/status\n");
+			vm.write("\nsed -n '/^SigIgn:/p' /proc/self/status\n");
 			for (let i = 0; i < 600 && !/SigIgn:\s+\w{16}/.test(out); i++) await new Promise((r) => setTimeout(r, 100));
 			assert.match(out, /SigIgn:\s+0{16}/, "the console's programs do not ignore ^C");
 			await poweroff(vm);   // as the user: poweroff goes through sudo
