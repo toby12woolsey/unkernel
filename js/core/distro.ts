@@ -94,6 +94,7 @@ export interface DistroInfo {
 }
 
 const SB = 1024, HEAD = 65536;
+const DIGEST_CHUNK = 4 * 1024 * 1024;
 const EROFS_MAGIC = 0xe0f5e1e2, EXT4_MAGIC = 0xef53;
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -138,6 +139,8 @@ export class DistroDisk implements BlockDevice {
 	readonly readOnly = true;
 	readonly flags = F_RO;
 	readonly blockSize?: number;
+	#digest?: { stamp: string | undefined; value: string };
+	#checking: Promise<string | undefined> | null = null;
 
 	/** @internal Use DistroDisk.open(). */
 	constructor(inner: BlockDevice, info: DistroInfo) {
@@ -178,16 +181,59 @@ export class DistroDisk implements BlockDevice {
 	}
 
 	snapshotState(): DiskSnapshotState {
-		return { name: this.info.name, identity: this.info.identity, gen: 0, stamp: stampOf(this.inner)?.stamp };
+		const stamp = stampOf(this.inner)?.stamp;
+		const contentDigest = this.#digest?.stamp === stamp ? this.#digest?.value : undefined;
+		return { name: this.info.name, identity: this.info.identity, gen: 0, stamp, contentDigest };
+	}
+
+	/** Hash every byte without keeping a second copy of the image in memory. */
+	verifySnapshotContent(): Promise<string | undefined> {
+		if (this.#checking) return this.#checking;
+		const checking = this.#hashSnapshotContent();
+		this.#checking = checking;
+		const clear = () => { this.#checking = null; };
+		void checking.then(clear, clear);
+		return checking;
+	}
+
+	async #hashSnapshotContent(): Promise<string | undefined> {
+		const subtle = globalThis.crypto?.subtle;
+		if (!subtle) return undefined;
+		const stamp = stampOf(this.inner)?.stamp;
+		if (stamp !== undefined && this.#digest?.stamp === stamp) return this.#digest.value;
+		const parts = new Uint8Array(Math.ceil(this.size / DIGEST_CHUNK) * 32);
+		const buffer = new Uint8Array(Math.min(this.size, DIGEST_CHUNK));
+		for (let off = 0; off < this.size; off += DIGEST_CHUNK) {
+			const chunk = buffer.subarray(0, Math.min(buffer.length, this.size - off));
+			await this.read(off, [chunk]);
+			parts.set(new Uint8Array(await subtle.digest("SHA-256", chunk)), off / DIGEST_CHUNK * 32);
+		}
+		const value = `sha256-chunks-4m:${hex(new Uint8Array(await subtle.digest("SHA-256", parts)))}`;
+		if (stampOf(this.inner)?.stamp !== stamp) throw new Error("the distro changed while it was being checked");
+		this.#digest = { stamp, value };
+		return value;
 	}
 
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
-		return { state: this.snapshotState(), done: Promise.resolve() };
+		const state = this.snapshotState();
+		const done = this.verifySnapshotContent().then((digest) => { state.contentDigest = digest; }, () => {
+			// A disk reachable only through cached ranges can still resume from
+			// its original source and validator.
+		});
+		return { state, done };
+	}
+
+	get saving(): Promise<void> | null {
+		return this.#checking?.then(() => {}) ?? null;
 	}
 
 	/** Close the underlying disk (a FileDisk's descriptor), if it can be. */
-	close(): void {
-		(this.inner as { close?: () => void }).close?.();
+	close(): MaybePromise<void> {
+		if (this.#checking) {
+			const close = () => this.inner.close?.();
+			return this.#checking.then(close, close);
+		}
+		return this.inner.close?.();
 	}
 }
 
@@ -242,7 +288,7 @@ export async function openDistro(src: DistroSource, registry: DeviceRegistry | u
 	try {
 		return { disk: await DistroDisk.open(dev, { name, log: ctx.log }), owned };
 	} catch (e) {
-		if (owned) try { (dev as { close?: () => void }).close?.(); } catch {}
+		if (owned) try { await dev.close?.(); } catch {}
 		throw new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
 }

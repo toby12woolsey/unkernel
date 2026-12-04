@@ -55,7 +55,7 @@ export const IRQ_BLOCK = 3;
 const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
 const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
-const MAX_DEVS = 16;
+export const MAX_BLOCK_DEVICES = 16;
 
 // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
 // nr_segs u32 @24, status s32 @28, segs[] {addr u64, len u64} @32.
@@ -84,6 +84,7 @@ export interface BlockDevice {
 	flush?(): MaybePromise<unknown>;
 	discard?(off: number, len: number): MaybePromise<unknown>;
 	writeZeroes?(off: number, len: number): MaybePromise<unknown>;
+	close?(): MaybePromise<void>;
 	/**
 	 * Flushes reach storage that outlives the host process or page (a file,
 	 * IndexedDB, OPFS). Kernel.requestSync() waits only for such disks, which must
@@ -92,9 +93,9 @@ export interface BlockDevice {
 	readonly persistent?: boolean;
 	/** Number of flushes issued so far (see FlushTracker). */
 	readonly flushSeq?: number;
-	/** Resolves once a flush issued after the `after`-th one has completed successfully. */
-	whenFlushed?(after: number): Promise<void>;
-	/** A save in flight, if any (CowDisk): requestSync() waits for it when the kernel is not running. */
+	/** Resolves once a flush issued after the `after`-th one succeeds, or the caller withdraws the wait. */
+	whenFlushed?(after: number, signal?: AbortSignal): Promise<void>;
+	/** A save in flight, if any: requestSync() waits for it when the kernel is not running. */
 	readonly saving?: Promise<void> | null;
 	/**
 	 * Snapshot support: which disk this is and its write generation now.
@@ -121,6 +122,8 @@ export interface DiskSnapshotState {
 	gen: number;
 	/** What changes when another program writes the disk (a file's size and mtime), if known. */
 	stamp?: string;
+	/** A transport-independent digest of a read-only distro, when available. */
+	contentDigest?: string;
 }
 
 /** Block I/O counters of one kernel (Kernel.block.stats). */
@@ -170,8 +173,9 @@ export class BlockHost {
 	 * @param disks  backends; index i becomes /dev/wd('a'+i)
 	 */
 	constructor(kernel: Kernel, disks: BlockDevice[] = []) {
+		if (disks.length > MAX_BLOCK_DEVICES) throw new RangeError(`at most ${MAX_BLOCK_DEVICES} block devices are supported (${disks.length} given)`);
 		this.k = kernel;
-		this.disks = disks.slice(0, MAX_DEVS);
+		this.disks = disks.slice();
 		this.done = [];
 		this.inflight = 0;
 		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0 };
@@ -289,7 +293,7 @@ export class BlockHost {
 export class FlushTracker {
 	flushSeq = 0;
 	flushedSeq = 0;
-	waiters: Array<{ after: number; resolve: () => void }> = [];
+	waiters = new Set<{ after: number; finish: () => void }>();
 
 	/** A flush starts: its sequence number. */
 	begin(): number {
@@ -300,12 +304,20 @@ export class FlushTracker {
 	done(seq: number): void {
 		if (seq <= this.flushedSeq) return;
 		this.flushedSeq = seq;
-		this.waiters = this.waiters.filter((w) => (w.after < seq ? (w.resolve(), false) : true));
+		for (const w of this.waiters) if (w.after < seq) w.finish();
 	}
 
-	whenFlushed(after: number): Promise<void> {
-		if (this.flushedSeq > after) return Promise.resolve();
-		return new Promise((resolve) => this.waiters.push({ after, resolve }));
+	whenFlushed(after: number, signal?: AbortSignal): Promise<void> {
+		if (this.flushedSeq > after || signal?.aborted) return Promise.resolve();
+		return new Promise((resolve) => {
+			const waiter = { after, finish: () => {
+				this.waiters.delete(waiter);
+				signal?.removeEventListener("abort", waiter.finish);
+				resolve();
+			} };
+			this.waiters.add(waiter);
+			signal?.addEventListener("abort", waiter.finish, { once: true });
+		});
 	}
 }
 
@@ -554,8 +566,8 @@ export class CowDisk implements BlockDevice {
 		return this.flushes.flushSeq;
 	}
 
-	whenFlushed(after: number): Promise<void> {
-		return this.flushes.whenFlushed(after);
+	whenFlushed(after: number, signal?: AbortSignal): Promise<void> {
+		return this.flushes.whenFlushed(after, signal);
 	}
 
 	/** Number of blocks that differ from the base (stored or in memory). */
@@ -1001,10 +1013,12 @@ export interface DistroHeader {
 
 const HEADER_MAGIC = "KWDISTRO";
 
-/** The total size in a 206 response's Content-Range. */
-const totalOf = (r: Response): number | undefined => {
-	const m = /\/(\d+)\s*$/.exec(r.headers.get("content-range") ?? "");
-	return m ? Number(m[1]) : undefined;
+/** The byte interval and image size named by a single-range response. */
+const rangeOf = (r: Response): { start: number; end: number; size: number } | null => {
+	const m = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(r.headers.get("content-range")?.trim() ?? "");
+	if (!m) return null;
+	const start = Number(m[1]), end = Number(m[2]), size = Number(m[3]);
+	return Number.isSafeInteger(size) && start <= end && end < size ? { start, end, size } : null;
 };
 
 /** The distro header at offset 0 of an image, or null (none, another version, or another size than `size`). */
@@ -1122,16 +1136,16 @@ export class HttpBase implements DiskBase {
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-		const cr = r.headers.get("content-range");
-		const m = cr && /\/(\d+)\s*$/.exec(cr);
-		if (r.status !== 206 || !m) {
+		const range = rangeOf(r);
+		if (r.status !== 206 || !range || range.start !== 0 || range.end !== Math.min(chunkSize, range.size) - 1) {
 			void r.body?.cancel().catch(() => {});
-			throw new Error(`${url}: server does not support Range requests`);
+			throw new Error(`${url}: server did not return the requested opening Range`);
 		}
 		const head = new Uint8Array(await r.arrayBuffer());
+		if (head.length !== range.end + 1) throw new Error(`${url}: wrong length for the opening Range`);
 		const b = new HttpBase();
 		b.url = url;
-		b.size = Number(m[1]);
+		b.size = range.size;
 		if (log) b.log = log;
 		const validator = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
 		b.identity = `${url} ${b.size} ${validator}`;
@@ -1206,9 +1220,16 @@ export class HttpBase implements DiskBase {
 	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
 	#check(r: Response, total: number | undefined, what: string, validator: string | null = this.validator): void {
 		const v = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		if ((total === undefined || total === this.size) && !(validator && v && v !== validator)) return;
-		void r.body?.cancel().catch(() => {});
+		if ((total === undefined || total === this.size) && !(validator && (v || this.validator !== null) && v !== validator)) return;
 		throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total ?? "?"}, ${v || "no validator"}; opened as ${this.size}, ${validator || "no validator"})`);
+	}
+
+	#checkRange(r: Response, start: number, end: number, what: string, validator: string): void {
+		if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
+		const range = rangeOf(r);
+		if (!range || range.start !== start || range.end !== end - 1)
+			throw new Error(`${this.url}: ${what}: invalid Content-Range (${r.headers.get("content-range") ?? "missing"})`);
+		this.#check(r, range.size, what, validator);
 	}
 
 	/** The validator open() saw ("" if the server sends none). */
@@ -1224,19 +1245,16 @@ export class HttpBase implements DiskBase {
 	 */
 	async #get(headers: Record<string, string> | undefined, ok: (r: Response) => void): Promise<Response> {
 		const init: RequestInit = headers ? { headers } : {};
-		if (!this.#seen) {
-			const r = await fetch(this.url, init);
-			ok(r);
+		const get = async (cache?: RequestCache) => {
+			const r = await fetch(this.url, { ...init, cache });
+			try { ok(r); } catch (e) {
+				void r.body?.cancel().catch(() => {});
+				throw e;
+			}
 			return r;
-		}
-		const cached = await fetch(this.url, { ...init, cache: "force-cache" });
-		try {
-			ok(cached);
-			return cached;
-		} catch {}
-		const r = await fetch(this.url, { ...init, cache: "reload" });
-		ok(r);
-		return r;
+		};
+		if (!this.#seen) return get();
+		try { return await get("force-cache"); } catch { return get("reload"); }
 	}
 
 	/** Read-ahead (HttpBaseOptions.readAhead): the largest window in chunks (0: off), the chunk after the last window (-1: none) and its size. */
@@ -1303,11 +1321,8 @@ export class HttpBase implements DiskBase {
 			this.stats.requests++;
 			if (ahead) this.stats.aheadRequests++;
 			else this.stats.lazyRequests++;
-			const r = await this.#get({ range: `bytes=${start}-${end - 1}` }, (r) => {
-				if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
-				if (this.validator !== null || this.#seen)
-					this.#check(r, totalOf(r) ?? -1, what, this.validator ?? this.#seen);
-			});
+			const r = await this.#get({ range: `bytes=${start}-${end - 1}` },
+				(r) => this.#checkRange(r, start, end, what, this.validator ?? this.#seen));
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
 			let pos = start, c = c0, cur = new Uint8Array(cs), fill = 0;
@@ -1439,8 +1454,7 @@ export class HttpBase implements DiskBase {
 					const len = r.headers.get("content-encoding") ? null : r.headers.get("content-length");
 					this.#check(r, len === null ? undefined : Number(len), "GET", validator);
 				} else {
-					if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-					this.#check(r, totalOf(r) ?? -1, `${what} ${from}-${to - 1}`, validator);
+						this.#checkRange(r, from, to, `${what} ${from}-${to - 1}`, validator);
 				}
 			});
 			if (!r.body) throw new Error("no response body");

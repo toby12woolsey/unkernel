@@ -59,6 +59,8 @@ export class FileDisk implements BlockDevice {
 	gen = 0;
 	uid?: string;
 	#sealed = true;
+	#flushTail: Promise<void> | null = null;
+	#closed = false;
 
 	constructor(path: string, { readOnly = false }: { readOnly?: boolean } = {}) {
 		this.path = path;
@@ -101,21 +103,23 @@ export class FileDisk implements BlockDevice {
 
 	/** Sync the image, store the generation in the sidecar (created now if needed). */
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
-		if (!this.readOnly) {
-			this.flush();
-			this.uid ??= randomBytes(16).toString("hex");
-			this.#writeSidecar();
-			this.#sealed = true;
-		}
-		return { state: this.snapshotState(), done: Promise.resolve() };
+		if (this.readOnly) return { state: this.snapshotState(), done: Promise.resolve() };
+		this.uid ??= randomBytes(16).toString("hex");
+		this.#writeSidecar();
+		this.#sealed = true;
+		return { state: this.snapshotState(), done: this.flush() };
 	}
 
 	get flushSeq(): number {
 		return this.flushes.flushSeq;
 	}
 
-	whenFlushed(after: number): Promise<void> {
-		return this.flushes.whenFlushed(after);
+	whenFlushed(after: number, signal?: AbortSignal): Promise<void> {
+		return this.flushes.whenFlushed(after, signal);
+	}
+
+	get saving(): Promise<void> | null {
+		return this.#flushTail;
 	}
 
 	read(off: number, views: Uint8Array[]): void {
@@ -139,13 +143,28 @@ export class FileDisk implements BlockDevice {
 		}
 	}
 
-	flush(): void {
+	flush(): Promise<void> {
+		if (this.#closed) return Promise.reject(new Error("disk is closed"));
+		if (this.readOnly) return Promise.resolve();
 		const seq = this.flushes.begin();
-		fs.fdatasyncSync(this.fd);
-		this.flushes.done(seq);
+		const sync = () => new Promise<void>((resolve, reject) => {
+			fs.fdatasync(this.fd, (error) => {
+				if (error) { reject(error); return; }
+				this.flushes.done(seq);
+				resolve();
+			});
+		});
+		const done = this.#flushTail ? this.#flushTail.then(sync) : sync();
+		const tail = done.then(() => {}, () => {});
+		this.#flushTail = tail;
+		void tail.then(() => { if (this.#flushTail === tail) this.#flushTail = null; });
+		return done;
 	}
 
-	close(): void {
+	close(): void | Promise<void> {
+		if (this.#closed) return;
+		this.#closed = true;
+		if (this.#flushTail) return this.#flushTail.then(() => fs.closeSync(this.fd));
 		fs.closeSync(this.fd);
 	}
 }

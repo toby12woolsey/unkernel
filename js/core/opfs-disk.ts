@@ -345,8 +345,8 @@ export class OpfsDisk implements BlockDevice {
 		return this.flushes.flushSeq;
 	}
 
-	whenFlushed(after: number): Promise<void> {
-		return this.flushes.whenFlushed(after);
+	whenFlushed(after: number, signal?: AbortSignal): Promise<void> {
+		return this.flushes.whenFlushed(after, signal);
 	}
 
 	/** The requests waiting on extents, if any (settled()/requestSync() wait for them). */

@@ -13,8 +13,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
-import { snapshotDiskMismatch } from "../js/core/snapshot.ts";
+import { BlockHost, CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { DistroDisk } from "../js/core/distro.ts";
+import { snapshotDiskMismatch, verifySnapshotDisks } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
@@ -383,6 +384,13 @@ function fakeKernel(disks: ConstructorParameters<typeof Kernel>[0]["disks"]) {
 }
 const irqBits = (k: Kernel) => k.dv().getUint32(k.irqAddr!, true);
 
+test("the block host rejects disks past the kernel's attachment limit", () => {
+	const k = fakeKernel([]);
+	const disks = Array.from({ length: 17 }, () => new CowDisk(new ZeroBase(B)));
+	assert.equal(new BlockHost(k, disks.slice(0, 16)).disks.length, 16);
+	assert.throws(() => new BlockHost(k, disks), /at most 16 block devices/);
+});
+
 test("requestSync: true after a later flush of every persistent disk", async () => {
 	const { d } = await openDisk();
 	const mem = new CowDisk(new ZeroBase(8 * B)); // not persistent: ignored
@@ -406,6 +414,55 @@ test("requestSync: false on a timeout, and the bit is cleared", async () => {
 	assert.equal(await fakeKernel([]).requestSync(), true, "no persistent disk: nothing to wait for");
 });
 
+test("requestSync: one caller can time out while a later request still waits", async () => {
+	const { d } = await openDisk();
+	const k = fakeKernel([d]);
+	const expires = k.requestSync({ timeout: 5 });
+	const later = k.requestSync({ timeout: 2000 });
+	assert.equal(await expires, false);
+	assert.equal(irqBits(k) & (1 << IRQ_SYNC), 1 << IRQ_SYNC);
+	assert.equal(d.flushes.waiters.size, 1);
+	await d.flush();
+	assert.equal(await later, true);
+	assert.equal(d.flushes.waiters.size, 0);
+});
+
+test("strict HTTP disks validate both boundaries and the opening validator", async (t) => {
+	for (const wrongRange of [true, false]) {
+		let calls = 0;
+		const fetch = t.mock.method(globalThis, "fetch", async () => {
+			const first = calls++ === 0;
+			const headers = new Headers({ "content-range": first || wrongRange ? "bytes 0-3/8" : "bytes 4-7/8" });
+			if (first || wrongRange) headers.set("etag", '"disk"');
+			return new Response(new Uint8Array(4), { status: 206, headers });
+		});
+		try {
+			const disk = await HttpBase.open("https://example.invalid/disk", { strict: true, chunkSize: 4, readAhead: 0 });
+			await assert.rejects(async () => disk.read(4, 4), wrongRange ? /invalid Content-Range/ : /no validator/);
+			assert.equal(calls, 3, "opening request and a retry without the cached response");
+		} finally { fetch.mock.restore(); }
+	}
+});
+
+test("a snapshot accepts identical read-only distro bytes at a new location", async () => {
+	const image = new Uint8Array(128 * 1024);
+	new DataView(image.buffer).setUint32(1024, 0xe0f5e1e2, true);
+	image.set(new TextEncoder().encode("kwroot"), 1024 + 64);
+	const open = (bytes: Uint8Array, stamp: string) => DistroDisk.open({
+		size: bytes.length,
+		read(off, views) { for (const v of views) { v.set(bytes.subarray(off, off + v.length)); off += v.length; } },
+		write() { throw new Error("read-only"); },
+		snapshotState: () => ({ stamp, name: stamp, identity: stamp, gen: 0 }),
+	});
+	const original = await open(image, "file stamp");
+	const { state, done } = original.snapshotSeal();
+	await done;
+	assert.equal(await verifySnapshotDisks([state], [await open(image, "HTTP stamp")]), null);
+	const changed = image.slice();
+	changed[90 * 1024] = 1;
+	assert.match((await verifySnapshotDisks([state], [await open(changed, "updated HTTP stamp")]))!, /different distro contents/);
+});
+
 test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse", async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-test-"));
 	try {
@@ -426,13 +483,15 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 			d.write(B, [fill(3)]);
 			const mark = d.flushSeq;
 			const synced = d.whenFlushed(mark);
-			d.flush();
+			await d.flush();
 			await synced;
 			assert.equal(d.flushSeq, mark + 1);
 		} finally {
-			d.close();
+			await d.close();
 		}
-		assert.equal(new FileDisk(file, { readOnly: true }).persistent, false);
+		const ro = new FileDisk(file, { readOnly: true });
+		assert.equal(ro.persistent, false);
+		await ro.close();
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}

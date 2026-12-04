@@ -122,6 +122,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 	// With several URLs, all are tried at once and the first to complete the
 	// handshake (the stream 0 CONTINUE) wins; the others are closed.
 	function connectWs(): Promise<WebSocket> {
+		if (!urls.length) return Promise.reject(new Error("no Wisp server configured"));
 		if (ready) return ready;
 		if (performance.now() - failedAt < RETRY_MS) return Promise.reject(new Error("wisp server unavailable"));
 		ready = new Promise<WebSocket>((resolve, reject) => {

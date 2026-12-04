@@ -17,6 +17,7 @@
 // and the snapshot lists them (`ttys`) for attach().
 
 import type { BlockDevice, DiskSnapshotState } from "./block.ts";
+import { DistroDisk } from "./distro.ts";
 import type { CameraSnapshot } from "./camera.ts";
 import { MAX_CPUS } from "./cpu.ts";
 import type { DisplaySnapshot } from "./display.ts";
@@ -280,10 +281,27 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 			return `disk ${diskName(i)} (${now.name}) is not the disk of the snapshot (${s.name})`;
 		if (now.gen !== s.gen)
 			return `disk ${diskName(i)} (${now.name}) was written after the snapshot (generation ${now.gen}, the snapshot has ${s.gen})`;
-		if ((now.stamp ?? "") !== (s.stamp ?? ""))
+		const contentMatch = d instanceof DistroDisk && s.contentDigest && now.contentDigest && now.contentDigest === s.contentDigest;
+		if (d instanceof DistroDisk && s.contentDigest && now.contentDigest && !contentMatch)
+			return `disk ${diskName(i)} (${now.name}) has different distro contents from the snapshot`;
+		if (!contentMatch && (now.stamp ?? "") !== (s.stamp ?? ""))
 			return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
 	}
 	return null;
+}
+
+/** Verify a distro supplied from a different source before checking its snapshot state. */
+export async function verifySnapshotDisks(saved: DiskSnapshotState[], disks: BlockDevice[]): Promise<string | null> {
+	for (const [i, disk] of disks.entries()) {
+		const s = saved[i];
+		if (!(disk instanceof DistroDisk) || !s?.contentDigest) continue;
+		const now = disk.snapshotState();
+		if (now.identity !== s.identity || now.contentDigest || now.stamp !== undefined && now.stamp === s.stamp) continue;
+		try { await disk.verifySnapshotContent(); } catch (e) {
+			throw new Error(`disk ${diskName(i)} (${now.name}) could not verify the distro contents: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	}
+	return snapshotDiskMismatch(saved, disks);
 }
 
 const PAGE = 4096;

@@ -219,30 +219,56 @@ export interface SkippedDisk {
 	reason: string;
 }
 
+/** Dispose of SDK-owned disks after an aborted boot or a kernel exit. */
+export async function closeDisks(disks: BlockDevice[]): Promise<void> {
+	await Promise.allSettled([...new Set(disks)].map(async (disk) => {
+		await disk.saving?.catch(() => {});
+		if (disk.close) await disk.close();
+		else await (disk as CowDisk).store?.close?.();
+	}));
+}
+
 /**
- * Build the disks: objects are passed through, specs built by `registry`
- * in order. Returns the devices and the optional specs left out.
+ * Build the disks. Independent HTTP reads start together. Other factories
+ * retain their order, including those that claim a persistent store.
+ * Return the devices and skipped specs in the caller's order.
  */
 export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
 	ctx: Omit<DeviceContext, "index">): Promise<{ disks: BlockDevice[]; skipped: SkippedDisk[] }> {
-	const disks: BlockDevice[] = [], skipped: SkippedDisk[] = [];
-	for (let index = 0; index < items.length; index++) {
-		const item = items[index]!;
-		if (!isDiskSpec(item)) {
-			disks.push(item);
-			continue;
-		}
+	type Built = { disk: BlockDevice; owned: boolean } | { skipped: SkippedDisk };
+	async function build(item: DiskSpec, index: number): Promise<Built> {
 		const make = registry?.disks[item.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
 		try {
 			checkVersion(item, "disk kind");
 			if (!make) throw new BootError("support", `disk kind "${item.kind}" is not available on this platform`);
-			disks.push(await make(item, { ...ctx, index }));
+			return { disk: await make(item, { ...ctx, index }), owned: true };
 		} catch (e) {
 			const reason = (e as Error)?.message ?? String(e);
 			if (!item.optional) throw e instanceof BootError ? e : new BootError("boot", `disk ${index} (${item.kind}): ${reason}`, { cause: e });
 			ctx.log(`[host] disk ${index} (${item.kind}) left out: ${reason}`);
-			skipped.push({ index, kind: item.kind, reason });
+			return { skipped: { index, kind: item.kind, reason } };
 		}
+	}
+	let previous: Promise<unknown> = Promise.resolve();
+	const results = await Promise.allSettled(items.map((item, index): Promise<Built> => {
+		if (!isDiskSpec(item)) return Promise.resolve({ disk: item, owned: false });
+		if (item.kind === "http" && (!item.persist || item.readOnly)) return build(item, index);
+		const next = previous.then(() => build(item, index));
+		previous = next;
+		return next;
+	}));
+	const disks: BlockDevice[] = [], skipped: SkippedDisk[] = [], owned: BlockDevice[] = [];
+	for (const r of results) if (r.status === "fulfilled") {
+		if ("skipped" in r.value) skipped.push(r.value.skipped);
+		else {
+			disks.push(r.value.disk);
+			if (r.value.owned) owned.push(r.value.disk);
+		}
+	}
+	const failed = results.find((r) => r.status === "rejected");
+	if (failed?.status === "rejected") {
+		await closeDisks(owned.filter((d) => !items.includes(d)));
+		throw failed.reason;
 	}
 	return { disks, skipped };
 }

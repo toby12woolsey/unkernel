@@ -45,7 +45,7 @@ import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
-import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, verifySnapshotDisks, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { SMP_PATCH_SECTION } from "./kpatch.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
@@ -75,6 +75,7 @@ const IRQ_VIRTIO = 10;
 const IRQ_DROP_CACHES = 11;
 const EBUSY = 16;
 const ENOSYS = 38;
+const SNAPSHOT_REQUEST_TIMEOUT_MS = 10000;
 
 const textDecoder = new TextDecoder();
 
@@ -82,6 +83,7 @@ const textDecoder = new TextDecoder();
 interface SnapshotWaiter {
 	resolve: (s: KernelSnapshot) => void;
 	reject: (e: Error) => void;
+	cancel: () => void;
 	stop: boolean;
 	commit?: SnapshotOptions["commit"];
 	commitTimeoutMs: number;
@@ -430,6 +432,8 @@ export class Kernel {
 	netMac: Uint8Array | null = null;
 	/** The snapshot() in progress, until its consistent point. */
 	snapshotWaiter: SnapshotWaiter | null = null;
+	#syncWaiters = new Set<(ok: boolean) => void>();
+	#snapshotHoldEnd: AbortController | null = null;
 	/** snapshot({ commit }): the kernel waits at its consistent point for the commit (and a hold). */
 	snapshotHeld = false;
 	/** While snapshotHeld: settles once the sealed disks are durable (true) or failed (false); sync() answers with it. */
@@ -494,7 +498,10 @@ export class Kernel {
 			// A snapshot asked for that never reached its consistent point.
 			const w = this.snapshotWaiter;
 			this.snapshotWaiter = null;
+			w?.cancel();
 			w?.reject(new Error(`snapshot: the kernel ended before its consistent point (${res.reason})`));
+			this.#snapshotHoldEnd?.abort(new Error(`the kernel has ended (${res.reason})`));
+			for (const finish of this.#syncWaiters) finish(false);
 			// A camera still streaming, or a capture still open: the source lets its device go (a page's
 			// camera or microphone light).
 			this.camera?.close();
@@ -866,9 +873,8 @@ export class Kernel {
 	 * Ask the kernel to sync (IRQ_SYNC) and wait until every persistent disk
 	 * (BlockDevice.persistent, with flushSeq and whenFlushed) has completed a
 	 * flush issued after this call, i.e. one whose save started after it.
-	 * Resolves true then, or false after `timeout` ms; on a timeout the bit
-	 * is cleared here, since a kernel without IRQ_SYNC support never clears
-	 * it. Resolves true at once when no disk is persistent.
+	 * Resolves true then, or false after `timeout` ms. The last waiter clears
+	 * an unhandled bit on timeout. With no persistent disk it resolves true at once.
 	 */
 	requestSync({ timeout = 3000 }: { timeout?: number } = {}): Promise<boolean> {
 		const disks = this.block.disks.filter((d) => d.persistent && typeof d.whenFlushed === "function");
@@ -880,17 +886,22 @@ export class Kernel {
 		// Held at a snapshot point: the disks were sealed there and nothing has run since.
 		if (this.snapshotHeld && this.heldDurable) return this.heldDurable;
 		const marks = disks.map((d) => d.flushSeq ?? 0);
-		this.setIrqBits(1 << IRQ_SYNC);
-		this.wake();
 		return new Promise((resolve) => {
-			const timer = setTimeout(() => {
-				if (!this.result) this.clearIrqBits(1 << IRQ_SYNC);
-				resolve(false);
-			}, timeout);
-			void Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!))).then(() => {
+			const ac = new AbortController();
+			const finish = (ok: boolean) => {
+				if (!this.#syncWaiters.delete(finish)) return;
 				clearTimeout(timer);
-				resolve(true);
-			});
+				ac.abort();
+				if (!ok && !this.result && !this.#syncWaiters.size) this.clearIrqBits(1 << IRQ_SYNC);
+				resolve(ok);
+			};
+			const timer = setTimeout(() => finish(false), timeout);
+			this.#syncWaiters.add(finish);
+			try {
+				void Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!, ac.signal))).then(() => finish(true), () => finish(false));
+				this.setIrqBits(1 << IRQ_SYNC);
+				this.wake();
+			} catch { finish(false); }
 		});
 	}
 
@@ -937,11 +948,17 @@ export class Kernel {
 			})();
 			if (why) return Promise.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${why}`));
 		}
-		const p = new Promise<KernelSnapshot>((resolve, reject) => (this.snapshotWaiter = {
-			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold,
-		}));
-		// Both bits at once: the kernel takes them together (one it does not know is ignored).
-		this.setIrqBits(1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0));
+		const bits = 1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0);
+		const p = new Promise<KernelSnapshot>((resolve, reject) => {
+			const cancel = awakeTimeout(() => {
+				this.snapshotWaiter = null;
+				this.clearIrqBits(bits);
+				reject(new Error("snapshot: the kernel did not reach its consistent point within 10 s (it may still be booting)"));
+			}, SNAPSHOT_REQUEST_TIMEOUT_MS);
+			this.snapshotWaiter = { resolve, reject, cancel, stop: stop || !!commit, commit, hold,
+				commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0) };
+		});
+		this.setIrqBits(bits);
 		this.wake();
 		return p;
 	}
@@ -1023,6 +1040,7 @@ export class Kernel {
 		const w = this.snapshotWaiter;
 		this.snapshotWaiter = null;
 		if (!w) return -EBUSY;
+		w.cancel();
 		const who = this.cstr(blocker, 64);
 		if (result) {
 			w.reject(new Error(`snapshot: errno ${-result}${who && who !== "-" ? `, ${who} did not park` : ""}`));
@@ -1035,25 +1053,30 @@ export class Kernel {
 			w.reject(new Error(`snapshot: ${busy.join(", ")} in flight`));
 			return -EBUSY;
 		}
-		// The disks' content at this point (no request in flight) becomes
-		// durable; their next writes start a new generation.
 		const sealed: Array<{ state: DiskSnapshotState; done: Promise<void> }> = [];
+		let snap: KernelSnapshot;
+		try {
+			const pending = this.input.map((c, i) => (i ? c : c.subarray(this.inputOffset)));
+			const input = new Uint8Array(pending.reduce((n, c) => n + c.length, 0));
+			pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
+			snap = {
+				version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
+				...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
+				monotonicMs: this.wasi.monotonicMs(), consoleSize: this.consoleSize, input, disks: [], devices: this.saveDevices(),
+			};
+		} catch (e) {
+			w.reject(new Error(`snapshot: copying guest state failed: ${(e as Error)?.message ?? e}`, { cause: e }));
+			return -EBUSY;
+		}
+		// Make the disks durable before reporting a saved snapshot.
 		try {
 			for (const d of this.block.disks) sealed.push(d.snapshotSeal!());
 		} catch (e) {
-			w.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + sealed.length)}: ${(e as Error).message}`));
+			void Promise.allSettled(sealed.map((s) => s.done));
+			w.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + sealed.length)}: ${(e as Error)?.message ?? e}`, { cause: e }));
 			return -EBUSY;
 		}
-		const pending = this.input.map((c, i) => (i ? c : c.subarray(this.inputOffset)));
-		const input = new Uint8Array(pending.reduce((n, c) => n + c.length, 0));
-		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
-		const snap: KernelSnapshot = {
-			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
-			...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
-			monotonicMs: this.wasi.monotonicMs(),
-			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
-			devices: this.saveDevices(),
-		};
+		snap.disks = sealed.map((s) => s.state);
 		try {
 			this.onSnapshot?.(snap);
 		} catch {}
@@ -1107,14 +1130,19 @@ export class Kernel {
 		if (w.hold && !this.result) {
 			// Stored: no timeout from here on; the hold's own decision, or the kernel's end.
 			const ended = new AbortController();
-			void this.exited.then((r) => ended.abort(new Error(`the kernel has ended (${r.reason})`)));
-			const exited = this.exited.then(() => "ended" as const);
+			this.#snapshotHoldEnd = ended;
+			let onEnd!: () => void;
+			const exited = new Promise<"ended">((resolve) => { onEnd = () => resolve("ended"); });
+			ended.signal.addEventListener("abort", onEnd, { once: true });
 			let how: string;
 			try {
 				how = String(await Promise.race([Promise.resolve().then(() => w.hold!(snap, ended.signal)), exited]));
 			} catch (e) {
 				this.log(`[host] snapshot: the hold failed (${(e as Error)?.message ?? e}); stopping at the snapshot`);
 				how = "stop";
+			} finally {
+				ended.signal.removeEventListener("abort", onEnd);
+				this.#snapshotHoldEnd = null;
 			}
 			if (how === "continue" && !this.result) {
 				this.#leaveHold(heldAt);
@@ -1293,9 +1321,9 @@ export class Kernel {
 		if (restore) {
 			// A disk that changed since the snapshot would not match the restored caches.
 			const why = snapshotCpuMismatch(restore, this.cpus)
-				?? snapshotDiskMismatch(restore.disks ?? [], this.block.disks)
 				?? snapshotDeviceMismatch(restore.devices ?? {}, this.devicesPresent(), this.opts.net?.mac)
-				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
+				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null)
+				?? await verifySnapshotDisks(restore.disks ?? [], this.block.disks);
 			if (why) throw new Error(`snapshot: ${why}`);
 		}
 		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;

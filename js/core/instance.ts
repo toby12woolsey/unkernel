@@ -6,7 +6,7 @@
 // kernel is, how to read local files and how to start a worker. With
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
-import type { BlockDevice, BlockStats } from "./block.ts";
+import { MAX_BLOCK_DEVICES, type BlockDevice, type BlockStats } from "./block.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
@@ -32,7 +32,7 @@ import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStat
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
-import { buildDisks, buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { buildDisks, buildNet, closeDisks, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDistro, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
 import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
@@ -964,13 +964,7 @@ export class KernelInstance implements KernelHandle {
 
 	async #closeDisks(): Promise<void> {
 		await this.settled();
-		for (const d of this.#owned) {
-			try {
-				const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-				if (typeof c.close === "function") c.close();
-				else await c.store?.close?.();
-			} catch {}
-		}
+		await closeDisks(this.#owned);
 	}
 
 	/** @internal Console output from the kernel. */
@@ -1244,19 +1238,25 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
 	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
-	const distro = opts.distro === undefined ? undefined : await openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec);
 	const items = opts.disks ?? [];
-	let built: Awaited<ReturnType<typeof buildDisks>>;
-	try {
-		built = await buildDisks(items, platform.devices, devCtx);
-	} catch (e) {
-		if (distro?.owned) distro.disk.close();
-		throw e;
-	}
-	const { skipped } = built;
-	const owned = built.disks.filter((d) => !items.includes(d));
+	const [opened, built] = await Promise.allSettled([
+		opts.distro === undefined ? undefined : openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec),
+		buildDisks(items, platform.devices, devCtx),
+	]);
+	const distro = opened.status === "fulfilled" ? opened.value : undefined;
+	const owned = built.status === "fulfilled" ? built.value.disks.filter((d) => !items.includes(d)) : [];
 	if (distro?.owned) owned.push(distro.disk);
-	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
+	if (opened.status === "rejected" || built.status === "rejected") {
+		await closeDisks(owned);
+		if (opened.status === "rejected") throw opened.reason;
+		if (built.status === "rejected") throw built.reason;
+	}
+	const { disks: additional, skipped } = built.value;
+	const disks = distro ? [distro.disk, ...additional] : additional;
+	if (disks.length > MAX_BLOCK_DEVICES) {
+		await closeDisks(owned);
+		throw new BootError("boot", `at most ${MAX_BLOCK_DEVICES} block devices are supported (${disks.length} given, including the distro if present)`);
+	}
 	const cmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init");
 
@@ -1268,6 +1268,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
 	} catch (e) {
 		void tailscale?.close();
+		await closeDisks(owned);
 		throw e;
 	}
 
@@ -1352,6 +1353,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		instance = new KernelInstance(kernel, module, cmdline, net, compileMs);
 	} catch (e) {
 		void tailscale?.close();
+		await closeDisks(owned);
 		throw e;
 	}
 	instance.attachTailscale(tailscale);
