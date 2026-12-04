@@ -2,6 +2,7 @@ name: Verify the Ubuntu LTS guest
 on:
   push:
     branches: [verify-ubuntu-26-04-lts]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -55,15 +56,16 @@ jobs:
           try {
             await page.goto(url);
             await page.waitFor("globalThis.KW?.ready && KW.config.guest === 'ubuntu'", "Ubuntu kernel", 120000);
+            assert.equal(await page.evaluate("document.getElementById('opt-distro-ubuntu')?.checked"), true);
             const first = await page.evaluate(`(async () => {
               const vm = await KW.ready();
-              const result = await vm.exec("sh", ["-c", ". /etc/os-release; echo $ID:$VERSION_ID; touch /tmp/ubuntu-smoke"]);
+              const result = await vm.exec("sh", ["-c", ". /etc/os-release; echo $ID:$VERSION_ID; touch ~/ubuntu-smoke"]);
               return { code: result.exitCode, name: result.stdout.trim() };
             })()`);
             assert.deepEqual(first, { code: 0, name: "ubuntu:26.04" });
             await page.goto(url);
             await page.waitFor("globalThis.KW?.ready && KW.config.guest === 'ubuntu'", "fresh Ubuntu kernel", 120000);
-            assert.equal(await page.evaluate(`(async () => (await (await KW.ready()).exec("sh", ["-c", "test ! -e /tmp/ubuntu-smoke"])).exitCode)()`), 0);
+            assert.equal(await page.evaluate(`(async () => (await (await KW.ready()).exec("sh", ["-c", "test ! -e ~/ubuntu-smoke"])).exitCode)()`), 0);
           } finally {
             await page.close();
             await server.kill();
