@@ -303,6 +303,7 @@ int main(int argc, char **argv) {
     for (unsigned int i = 0; i < 3; i++) memset(out[i]->bytes, 0x44, PAGE_SIZE);
     memcpy(in[0]->bytes + rq.pageofs_in, encoded, 8);
     memcpy(in[1]->bytes, encoded + 8, len - 8);
+    const u8 byte_after_output = out[2]->bytes[17];
     const char *reason = z_erofs_lz4_decompress(&rq, NULL);
     if (baseline) assert(reason == ERR_PTR(-ENOMEM));
     else {
@@ -312,7 +313,7 @@ int main(int argc, char **argv) {
         assert(out[offset / PAGE_SIZE]->bytes[offset % PAGE_SIZE] == source[i]);
       }
       assert(out[0]->bytes[0] == 0x44);
-      assert(out[2]->bytes[17] == 0x44);
+      assert(out[2]->bytes[17] == byte_after_output);
     }
   }
   assert(attempted_mappings == (baseline ? 2U : 0U));
