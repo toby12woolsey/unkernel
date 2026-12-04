@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Unkernel contributors
+# The image's default user is the guest administrator.
+
+user ALL=(ALL:ALL) NOPASSWD: ALL

@@ -8,7 +8,7 @@ into the kernel: the AArch64 front end (src/a64: a reference interpreter, a
 decoded-op tier and a wasm JIT) on an ISA-neutral MMU, block cache and JIT
 core (src/emu). Its contract with the kernel is `include/kw_emu.h` (ABI 3).
 The kernel bundle (`unkernel.wasm`) carries a small base initramfs that
-boots a distro image (Alpine or Debian, read-only erofs, attached as a disk)
+boots a distro image (Alpine, Debian or Ubuntu, read-only erofs, attached as a disk)
 under an overlay root, or the base shell without one. README.md is the overview,
 kernel/README.md maps the kernel directory and its build steps, and
 guest/README.md the guest side (base initramfs, distro images, guest

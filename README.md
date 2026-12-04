@@ -16,7 +16,7 @@ unkernel is Linux 7.x built as a single wasm module with a real MMU. The
 kernel (syscalls, scheduler, memory management, ext4, TCP/IP) is compiled
 code, not emulated, so programs get Linux's own behavior down to the edge
 cases. Only user programs are emulated: unmodified aarch64 (arm64) Linux
-binaries, so Alpine and Debian packages run as they are.
+binaries, so Alpine, Debian and Ubuntu packages run as they are.
 
 [Open a page](#-try-it-in-the-browser) and you have a Linux machine with a
 shell, a package manager, a persistent disk, internet access, and a screen
@@ -218,6 +218,7 @@ release of your version and keeps it in `~/.cache/unkernel`.
 
 ```sh
 npx unkernel --distro debian                 # Debian 13 instead (about 78 MB, downloaded once)
+npx unkernel --distro ubuntu                 # Ubuntu 26.04 LTS (ARM64)
 npx unkernel --distro none                   # no distro: the base shell (busybox)
 npx unkernel --data my-data.img              # changes persist on a /data disk, created on first use
 npx unkernel --display --sound               # a framebuffer and a sound card

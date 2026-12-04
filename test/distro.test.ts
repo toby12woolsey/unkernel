@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // createKernel({ distro }): the distroless bundle (kernel + base initramfs)
-// with a read-only distro image, for each of Alpine and Debian.
+// with the release distro images.
 //
 //   node --test test/distro.test.ts
 //   UNKERNEL_TEST_BASE_KERNEL=path ...      # another distroless bundle (default vendor/build/bundle/unkernel.wasm)
@@ -72,7 +72,7 @@ const poweroff = async (vm: Vm) => {
 	assert.equal(res.code, 0, res.reason);
 };
 
-for (const name of ["alpine", "debian"]) {
+for (const name of ["alpine", "debian", "ubuntu"]) {
 	const img = noKernel ? undefined : image(name);
 	const skip = noKernel || (!img && `no ${path.join(distroDir, `${name}.${format}`)} (kernel/build.sh distro ${name})`);
 	describe(`distro ${name} (${format})`, { skip, concurrency: 1 }, () => {
@@ -94,6 +94,23 @@ for (const name of ["alpine", "debian"]) {
 			assert.notEqual(w.exitCode, 0, "a write to the distro's disk fails");
 			await poweroff(vm);
 		});
+
+		if (name === "ubuntu") {
+			test("boots Ubuntu LTS with APT and starts fresh without a data disk", async (t) => {
+				const vm = await boot(t, { distro: img!.file });
+				assert.equal(await sh(vm, ". /etc/os-release; echo $ID:$VERSION_ID"), "ubuntu:26.04");
+				assert.equal(await sh(vm, "id -un"), "user");
+				assert.equal(await sh(vm, "sudo -n id -u"), "0");
+				assert.match(await sh(vm, "apt-get --version"), /^apt [0-9]/);
+				await sh(vm, "touch ~/ubuntu-session");
+				await poweroff(vm);
+
+				const fresh = await boot(t, { distro: img!.file });
+				await sh(fresh, "test ! -e ~/ubuntu-session");
+				await poweroff(fresh);
+			});
+			return;
+		}
 
 		test("the kw layer's shims: fx, claude, opencode, node, npm, npx, bun, bunx, uv and uvx last on PATH; without a network the first call exits 127 and installs nothing (Debian's docker shim too)", async (t) => {
 			const vm = await boot(t, { distro: img!.file });

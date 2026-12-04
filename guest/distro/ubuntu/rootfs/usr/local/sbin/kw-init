@@ -1,0 +1,6 @@
+#!/run/kw-lower/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Unkernel contributors
+# Ubuntu Base boots with the BusyBox init from the bundle.
+
+exec /run/kw-lower/bin/busybox init

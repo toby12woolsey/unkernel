@@ -248,7 +248,11 @@ export function DistroOptions() {
 	const o = useStore((s) => s.options);
 	// Distro: the images (debian first) and none, the base shell.
 	const mib1 = (n: number) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0)} MiB`;
-	const distros = [...DISTROS_OFFERED.map((d) => ({ value: d.name, label: capitalize(d.name), title: `${d.url}, ${mib1(d.size)}, streamed` })),
+	const distros = [...DISTROS_OFFERED.map((d) => ({
+		value: d.name,
+		label: d.name === "ubuntu" ? "Ubuntu 26.04 LTS" : capitalize(d.name),
+		title: `${d.url}, ${mib1(d.size)}, streamed`,
+	})),
 		{ value: "none", label: "None (base shell)", title: "no distro image: the base initramfs's busybox shell" }];
 	const distroNote = cfg.distroWhy ? `${cfg.distroWhy}.`
 		: `A read-only image under the root overlay; its changes are kept per distro on the data disk. Default ${DEFAULT_DISTRO}.`;

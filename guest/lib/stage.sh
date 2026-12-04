@@ -127,15 +127,15 @@ install_user() {
 
 # install_readme DEST DISTRO KEY=VALUE...: /home/user/README (mode 644)
 # from the one text of every distro, guest/common/README: @KEY@ becomes
-# VALUE, and the lines between "@if NAME" and "@end" stay only for DISTRO
-# NAME. Fails on a KEY the text has and the call does not give.
+# VALUE, and the lines between "@if NAME..." and "@end" stay for the
+# listed distros. Fails on a KEY the text has and the call does not give.
 install_readme() {
 	local dest=$1 distro=$2 out
 	shift 2
 	out="$dest/home/user/README"
 	awk -v distro="$distro" '
 		BEGIN { for (i = 2; i < ARGC; i++) { k = ARGV[i]; sub(/=.*/, "", k); v = substr(ARGV[i], length(k) + 2); val["@" k "@"] = v; ARGV[i] = "" } }
-		/^@if / { skip = $2 != distro; next }
+		/^@if / { skip = 1; for (i = 2; i <= NF; i++) if ($i == distro) skip = 0; next }
 		/^@end$/ { skip = 0; next }
 		skip { next }
 		{

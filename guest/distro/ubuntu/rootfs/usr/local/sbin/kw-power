@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Unkernel contributors
+# The shutdown hook flushes the guest's data disk before it powers off.
+
+action=${0##*/}
+case "$action" in
+	poweroff|reboot|halt) ;;
+	*) exit 2 ;;
+esac
+if [ "$(id -u)" != 0 ]; then
+	exec sudo -n "/usr/local/sbin/$action" "$@"
+fi
+echo "$action" > /run/kw-shutdown
+/run/kw-lower/bin/busybox "$action" "$@" || { status=$?; rm -f /run/kw-shutdown; exit "$status"; }
