@@ -360,8 +360,15 @@ that mounts a distro image read-only under an overlay root and runs its
 init; `createKernel()` without `distro` boots the base shell
 (busybox and unkernel's tools), which needs no download.
 
+For a Vite dev server using the npm package, exclude `unkernel` from
+dependency optimization so its Wasm files stay next to the SDK entry.
+
+```js
+export default { optimizeDeps: { exclude: ["unkernel"] } };
+```
+
 The distro images are not in the package. On Node, `fetchDistro("alpine")`
-(or `"debian"`) downloads one once from the GitHub release of the
+(or `"debian"` or `"ubuntu"`) downloads one once from the GitHub release of the
 package's version, checks it against the release's `distros.json` (size and
 SHA-256), keeps it in `~/.cache/unkernel` (`UNKERNEL_CACHE_DIR`) and
 returns its path; nothing else in the SDK downloads anything. In the
@@ -1029,7 +1036,7 @@ zig build test          # emulator tests
 ```
 
 The build makes the kernel bundle `vendor/build/bundle/unkernel.wasm` and
-the distro images `vendor/build/distro/{alpine,debian}.erofs` with their
+the distro images `vendor/build/distro/{alpine,debian,ubuntu}.erofs` with their
 index `distros.json`; a source checkout uses those and never downloads
 them. [guest/README.md](guest/README.md) describes the base system and how
 to add a distro.
@@ -1038,6 +1045,24 @@ to add a distro.
 build steps. [AGENTS.md](AGENTS.md) and [.agents/](.agents/) hold the
 contributor notes: the kernel, its devices and the guest image, invariants,
 workflows, which tests to run, and the [roadmap](.agents/status.md).
+
+### Run the browser app in Docker
+
+```sh
+docker build -t unkernel .
+docker run --rm -p 3000:3000 unkernel
+```
+
+The Docker build boots Ubuntu by default and includes Alpine and Debian in
+Settings. It serves the stock Ubuntu package archives through a limited
+HTTPS relay so `sudo apt update` and `sudo apt install` work on the hosted
+page. For general guest internet access, pass `--build-arg KW_WISP=URL`
+with a Wisp server that accepts the page's origin. A running page can also
+select a relay with `?wisp=URL`.
+
+The image starts with the pinned upstream Wasm bundle. To use a rebuilt
+kernel bundle, pass `--build-arg KW_BUNDLE_URL=URL` and
+`--build-arg KW_BUNDLE_SHA256=SHA256` for that bundle.
 
 ## 🙏 Credits
 

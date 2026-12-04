@@ -55,7 +55,7 @@ import { attachBluetooth } from "./bluetooth.ts";
 import { attachUsb } from "./usb.ts";
 import { cameraIn, micIn, soundOut } from "./media.ts";
 import {
-	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
+	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, verifySnapshotDisks,
 	type BlockDevice, type DataDiskBackend, type DistroDisk, type BootProgress, type DiskSpec, type DiskState, type DownloadProgress, type Kernel, type KernelHandle, type KernelSnapshot, type SnapshotHoldDecision,
 	type CameraColour, type GlStats, type VirglTotals,
 } from "./sdk.ts";
@@ -1006,8 +1006,16 @@ export function start(): void {
 		// Its data disk open in another tab: not resumed here, and kept (it is that tab's to resume).
 		const elsewhere = otherTab && meta.devices.data ? "the data disk is open in another tab" : null;
 		// A data disk that changed since can never resume it: forget it then.
-		const stale = !elsewhere && inlineDisks ? snapshotDiskMismatch(meta.disks, inlineDisks) : null;
-		const why = sessionMismatch(meta, kernelUrl, sessionDevicesFor(meta), distroRef) ?? elsewhere ?? stale;
+		const incompatible = sessionMismatch(meta, kernelUrl, sessionDevicesFor(meta), distroRef) ?? elsewhere;
+		let stale: string | null = null;
+		try {
+			if (!incompatible && inlineDisks) stale = await verifySnapshotDisks(meta.disks, inlineDisks);
+		} catch (e) {
+			const reason = (e as Error)?.message ?? String(e);
+			ui.check("session", "Suspended session", "info", `${label}; kept`, reason);
+			return null;
+		}
+		const why = incompatible ?? stale;
 		if (why) {
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, why);
 			ui.hostLog(`[host] suspended session (${label}) not offered: ${why}`);

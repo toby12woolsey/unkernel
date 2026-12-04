@@ -190,7 +190,9 @@ export default defineConfig({
 			name: "unkernel:build-info",
 			async config(_, { command }) {
 				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
+				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp),
+					__KW_UBUNTU_APT_PROXY__: JSON.stringify(process.env.KW_UBUNTU_APT_PROXY === "1"),
+					__KW_DEFAULT_DISTRO__: JSON.stringify(process.env.KW_DEFAULT_DISTRO || null) } };
 			},
 		},
 		// src/sdk.ts's kernelUrl and kernelSmpUrl, glUrl and vkShaderUrl, and
@@ -271,6 +273,7 @@ export default defineConfig({
 				// The images on the Node server (the dev server answers them in
 				// kernelPlugin() before Nitro sees them; Vercel's CDN serves them).
 				{ route: "/distros/**", handler: "./server/distros.ts" },
+					...(process.env.KW_UBUNTU_APT_PROXY === "1" ? [{ route: "/_ubuntu-apt/**", handler: "./server/ubuntu-apt.ts" }] : []),
 			],
 			hooks: {
 				compiled(n) { output = { dir: n.options.output.dir, publicDir: n.options.output.publicDir, preset: n.options.preset }; },

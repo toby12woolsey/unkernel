@@ -36,6 +36,14 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$stage/kw-build"
 install -m 644 /etc/ssl/certs/ca-certificates.crt "$stage/kw-build/ca-certificates.crt"
+cat > "$stage/kw-build/ubuntu-snapshot.sources" <<EOF
+Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/$UBUNTU_APT_SNAPSHOT/
+Suites: $UBUNTU_SUITE $UBUNTU_SUITE-updates $UBUNTU_SUITE-security $UBUNTU_SUITE-backports
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+Check-Valid-Until: no
+EOF
 (KW_DISTRO_FORMATS=erofs KW_EROFS_COMPRESS=none KW_DISTRO_HINT=0 KW_DISTRO_TRACE=0 \
 	distro_images "$gen" "$stage" "$UBUNTU_TARBALL" "ubuntu-$UBUNTU_VERSION")
 
@@ -45,7 +53,8 @@ node "$guest/tools/vm-run.ts" "$base_bundle" "$distro_out/$gen.erofs" --net --me
 	set -eu
 	export DEBIAN_FRONTEND=noninteractive
 	apt_snapshot() {
-		apt-get --snapshot '$UBUNTU_APT_SNAPSHOT' -o Acquire::https::CAInfo=/kw-build/ca-certificates.crt \
+		apt-get -o Dir::Etc::sourcelist=/kw-build/ubuntu-snapshot.sources -o Dir::Etc::sourceparts=- \
+			-o Acquire::https::CAInfo=/kw-build/ca-certificates.crt \
 			-o Acquire::Languages=none \"\$@\"
 	}
 	touch /tmp/kw-stamp
@@ -78,4 +87,12 @@ install_user "$stage" /bin/bash sudo audio video input users
 install_readme "$stage" ubuntu NAME="Ubuntu 26.04 LTS" USERLAND="glibc, bash" PKG="sudo apt install" \
 	MIRROR="Ubuntu's" DISTRO=ubuntu REPO=https://github.com/pithings/unkernel
 
-distro_images ubuntu "$stage" "$UBUNTU_TARBALL" "ubuntu-$UBUNTU_VERSION" "${user_owner[@]}"
+# Use an existing boot record when supplied. Otherwise generate one in the
+# build output, so a fresh checkout still makes a prefetchable browser image.
+if [ "${KW_DISTRO_HINT:-1}" != 0 ] && [ -z "${KW_DISTRO_TRACE:-}" ] && [ ! -f "$here/boot-files" ]; then
+	mkdir -p "$distro_out/ubuntu-trace"
+	KW_DISTRO_DIR="$distro_out/ubuntu-trace" KW_DISTRO_TRACE=1 \
+		distro_images ubuntu "$stage" "$UBUNTU_TARBALL" "ubuntu-$UBUNTU_VERSION" "${user_owner[@]}"
+else
+	distro_images ubuntu "$stage" "$UBUNTU_TARBALL" "ubuntu-$UBUNTU_VERSION" "${user_owner[@]}"
+fi

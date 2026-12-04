@@ -17,15 +17,14 @@ export interface DiskLock {
 	held: boolean;
 	how: string;
 	why?: unknown;
-	/** Web Locks, held: let go of it (otherwise held for the page's lifetime). */
+	/** Let go of a held lock before the end of the page's lifetime. */
 	release?: () => void;
 }
 
 /**
  * Hold the disk for this page's lifetime, if no other tab does:
- * navigator.locks (secure contexts), else a BroadcastChannel probe (plain
- * http LAN pages are not a secure context; two tabs opened in the same
- * instant may both win there).
+ * navigator.locks (secure contexts), else a BroadcastChannel election
+ * (plain HTTP LAN pages are not a secure context).
  */
 export function acquireDiskLock(name = DATA_DISK_NAME): Promise<DiskLock> {
 	const key = `kwdisk:${name}`;
@@ -64,21 +63,25 @@ export async function diskLockFreed(signal: AbortSignal, name = DATA_DISK_NAME):
 }
 
 async function probeLock(key: string, why?: unknown): Promise<DiskLock> {
-	if (typeof BroadcastChannel !== "function") return { held: true, how: "none (no Web Locks or BroadcastChannel)", why };
+	if (typeof BroadcastChannel !== "function") return { held: false, how: "no Web Locks or BroadcastChannel", why };
 	const ch = new BroadcastChannel(key);
+	const id = Array.from(globalThis.crypto.getRandomValues(new Uint32Array(4))).join("-");
 	let held = false, taken = false;
 	ch.onmessage = (e: MessageEvent) => {
-		if (e.data?.type === "held") taken = true;
-		else if (e.data?.type === "probe" && held) ch.postMessage({ type: "held" });
+		const message = e.data;
+		if (message?.type === "held") { taken = true; return; }
+		if (message?.type === "probe") ch.postMessage(held ? { type: "held" } : { type: "contender", id });
+		if ((message?.type === "probe" || message?.type === "contender") && typeof message.id === "string" && message.id < id)
+			taken = true;
 	};
-	ch.postMessage({ type: "probe" });
+	ch.postMessage({ type: "probe", id });
 	await sleep(300);
 	if (taken) {
 		ch.close();
 		return { held: false, how: "BroadcastChannel" };
 	}
 	held = true; // the channel stays open and answers probes for the page's lifetime
-	return { held: true, how: "BroadcastChannel" };
+	return { held: true, how: "BroadcastChannel", release: () => ch.close() };
 }
 
 /** The template: the kernel bundle's custom section unkernel.datadisk (kernel/build.sh datadisk, bundle). */

@@ -232,7 +232,8 @@ export interface DistroEntry {
 /** The images offered, debian first. */
 export const DISTROS_OFFERED: readonly DistroEntry[] = DISTROS;
 /** The ?distro= default. */
-export const DEFAULT_DISTRO = DISTROS_OFFERED.find((d) => d.name === "debian")?.name ?? DISTROS_OFFERED[0]?.name ?? "none";
+export const DEFAULT_DISTRO = DISTROS_OFFERED.find((d) => d.name === __KW_DEFAULT_DISTRO__)?.name
+	?? DISTROS_OFFERED.find((d) => d.name === "debian")?.name ?? DISTROS_OFFERED[0]?.name ?? "none";
 
 /**
  * Plain-HTTP hosts the guest's network answers with fetch() (net.ts), each
@@ -251,6 +252,11 @@ export const DEFAULT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
 	"mirror.unkernel.dev": "https://mirror.unkernel.dev",
 	// Ladybird's apt repository (apps/browsers/ladybird.ts), as Debian's.
 	"apt.ladybird.org": "https://mirror.unkernel.dev/ladybird",
+	...(__KW_UBUNTU_APT_PROXY__ && typeof location !== "undefined" ? {
+		"archive.ubuntu.com": `${location.origin}/_ubuntu-apt/archive`,
+		"security.ubuntu.com": `${location.origin}/_ubuntu-apt/security`,
+		"ports.ubuntu.com": `${location.origin}/_ubuntu-apt/ports`,
+	} : {}),
 });
 
 /** The project's source, linked from About and the boot notes. */

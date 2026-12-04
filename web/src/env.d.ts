@@ -15,6 +15,10 @@ declare const __KW_BUILD__: {
 
 /** KW_WISP at build time, split at commas: the page's default Wisp servers (net.ts); empty for the project's own. */
 declare const __KW_WISP__: readonly string[];
+/** The optional same-origin Ubuntu archive relay, registered by vite.config.ts. */
+declare const __KW_UBUNTU_APT_PROXY__: boolean;
+/** The build's preferred boot image, if available. */
+declare const __KW_DEFAULT_DISTRO__: string | null;
 
 /**
  * The page's kernel and distro images (vite.config.ts, web/scripts/kernel.ts

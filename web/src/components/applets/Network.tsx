@@ -103,6 +103,7 @@ function internet(v: TailscaleView): { text: string; title: string; warn?: boole
 	if (exitBlocked(v)) return { text: `Internet blocked: exit node ${exitName(v)}`, title: `Tailscale exit node ${exitName(v)}: ${exitLine(v)}`, warn: true };
 	if (v.state === "running" && v.exitNode?.usable) return { text: `Internet through exit node ${exitName(v)}`, title: `Tailscale exit node ${exitName(v)}: ${exitLine(v)}` };
 	const servers = cfg.wisp ?? DEFAULT_WISP_SERVERS;
+	if (!servers.length) return { text: "No internet relay configured", title: cfg.routes ? "Configured package mirrors remain reachable" : "Set a Wisp relay in Settings to enable guest internet access", warn: true };
 	const title = `Wisp: ${servers.join(", ")}${servers.length > 1 ? " (the first to answer)" : ""}`;
 	const wisp = servers.length === 1 ? hostOf(servers[0]!) : `the fastest of ${servers.length} servers`;
 	return { text: `Internet through Wisp, ${wisp}${cfg.tailscaleParam ? "; the tailnet through Tailscale" : ""}`, title };
@@ -181,13 +182,13 @@ function PathSketch({ v }: { v: TailscaleView }) {
 		);
 	}
 	const servers = cfg.wisp ?? DEFAULT_WISP_SERVERS;
-	const wisp = servers.length === 1 ? hostOf(servers[0]!).replace(/:\d+$/, "") : `Wisp ×${servers.length}`;
-	const wispTitle = `Wisp server${servers.length > 1 ? "s (the first to answer)" : ""}: ${servers.join(", ")}`;
-	const words = `the guest, this page, Wisp server ${servers.length === 1 ? hostOf(servers[0]!) : `the fastest of ${servers.length}`}, the internet${ts.shown ? `; and from this page the tailnet through Tailscale, ${ts.short}` : ""}`;
+	const wisp = !servers.length ? "No relay" : servers.length === 1 ? hostOf(servers[0]!).replace(/:\d+$/, "") : `Wisp ×${servers.length}`;
+	const wispTitle = servers.length ? `Wisp server${servers.length > 1 ? "s (the first to answer)" : ""}: ${servers.join(", ")}` : "No Wisp relay configured";
+	const words = `the guest and this page, ${servers.length ? `${wispTitle}, the internet` : "no internet relay"}${ts.shown ? `; and from this page the tailnet through Tailscale, ${ts.short}` : ""}`;
 	return (
 		<div id="tb-net-path" role="img" aria-label={`Network path: ${words}`}
 			className="grid min-w-0 grid-cols-[auto_minmax(12px,1fr)_auto_minmax(12px,1fr)_minmax(0,auto)_minmax(12px,1fr)_auto] items-center gap-y-1.5 font-sans">
-			{guest}<Link pulse={busy} />{page}<Link pulse={busy} /><Hop label={wisp} title={wispTitle} /><Link pulse={busy} />{internetHop()}
+				{guest}<Link pulse={busy} />{page}<Link pulse={busy && !!servers.length} /><Hop label={wisp} title={wispTitle} tone={servers.length ? "on" : "idle"} /><Link cut={!servers.length} pulse={busy && !!servers.length} />{internetHop(servers.length ? "on" : "idle")}
 			{ts.shown && (
 				<>
 					<span />

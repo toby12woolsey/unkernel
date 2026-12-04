@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createKernel, createImageFromKwsparse, bundledBoot, decodeSnapshot, encodeSnapshot, openDistroDisk, snapshotDiskMismatch } from "../js/node.ts";
+import { readDistroHeader } from "../js/core/block.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernelFile = path.resolve(process.env.UNKERNEL_TEST_BASE_KERNEL ?? path.join(root, "vendor/build/bundle/unkernel.wasm"));
@@ -96,6 +97,14 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 		});
 
 		if (name === "ubuntu") {
+			if (format === "erofs" && process.env.UNKERNEL_TEST_UBUNTU_PREFETCH === "1") {
+				test("the Ubuntu image advertises the boot prefetch range", () => {
+					const header = readDistroHeader(readFileSync(img!.file).subarray(0, 136));
+					assert.ok(header);
+					assert.equal(header.distro, "ubuntu");
+					assert.ok(header.prefetch > 0);
+				});
+			}
 			test("boots Ubuntu LTS with APT and starts fresh without a data disk", async (t) => {
 				const vm = await boot(t, { distro: img!.file });
 				assert.equal(await sh(vm, ". /etc/os-release; echo $ID:$VERSION_ID"), "ubuntu:26.04");
@@ -109,7 +118,6 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 				await sh(fresh, "test ! -e ~/ubuntu-session");
 				await poweroff(fresh);
 			});
-			return;
 		}
 
 		test("the kw layer's shims: fx, claude, opencode, node, npm, npx, bun, bunx, uv and uvx last on PATH; without a network the first call exits 127 and installs nothing (Debian's docker shim too)", async (t) => {
@@ -299,7 +307,7 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 			await poweroff(vm2);
 		});
 
-		const pm = name === "alpine" ? "apk add" : "apt install";
+		const pm = name === "alpine" ? "apk add" : name === "ubuntu" ? "sudo apt install" : "apt install";
 		const userShell = name === "alpine" ? "/bin/sh" : "/bin/bash";
 
 		test("the image's user: sessions and the console run as user (uid 1000, its groups, in /home/user), sudo -n works without a tty, root on request", async (t) => {
@@ -320,7 +328,9 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 			// Readable as the user: the boot's description, the README (owned by the user, naming this distro's package manager).
 			assert.match(await sh(vm, "cat /run/kw-base"), /^name=/m);
 			assert.equal(await sh(vm, "stat -c '%U:%G %a' ~/README /home/user"), "user:user 644\nuser:user 700");
-			assert.match(await sh(vm, "cat ~/README"), new RegExp(`\\n  ${pm} htop\\n.*\\n.*runs through sudo`));
+			const readme = await sh(vm, "cat ~/README");
+			assert.match(readme, new RegExp(`\\n  ${pm} htop\\n`));
+			if (name !== "ubuntu") assert.match(readme, /runs through sudo/);
 			assert.equal(await sh(vm, "ls -a /root 2>/dev/null | grep -c README || true"), "0");
 			vm.write("\necho \"con-$(id -un)-$(pwd)-$((6*7))\"\n");
 			for (let i = 0; i < 600 && !/con-\w+-\S+-42/.test(out); i++) await new Promise((r) => setTimeout(r, 100));
@@ -338,7 +348,8 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 			await poweroff(vm2);
 		});
 
-		test("every interactive shell gets the kw profile (prompt, command not found, PATH): the login shell, a nested shell, sudo -s, sudo -i", async (t) => {
+		const customShell = { skip: name === "ubuntu" && "Ubuntu uses its stock shell profile and APT commands" };
+		test("every interactive shell gets the kw profile (prompt, command not found, PATH): the login shell, a nested shell, sudo -s, sudo -i", customShell, async (t) => {
 			const vm = await boot(t, { distro: img!.file });
 			const pty = await vm.spawn(undefined, [], { cols: 200, rows: 50 });
 			let out = "";
@@ -377,7 +388,7 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 			await poweroff(vm);
 		});
 
-		test(`${name === "alpine" ? "apk" : "apt and apt-get"} typed in an interactive shell run through sudo for the user; \\${name === "alpine" ? "apk" : "apt"} is the real one`, async (t) => {
+		test(`${name === "alpine" ? "apk" : "apt and apt-get"} typed in an interactive shell run through sudo for the user; \\${name === "alpine" ? "apk" : "apt"} is the real one`, customShell, async (t) => {
 			const vm = await boot(t, { distro: img!.file });
 			// A package to install offline: Debian's from a .deb the user builds, Alpine's a virtual one.
 			const install = name === "alpine" ? "apk add --no-network -t kw-test busybox" : "apt install -y -q /tmp/kw-test.deb";
@@ -403,7 +414,7 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 			await poweroff(vm);
 		});
 
-		test("command not found and the shims install packages as the user, through sudo (offline: they get as far as the package manager)", async (t) => {
+		test("command not found and the shims install packages as the user, through sudo (offline: they get as far as the package manager)", customShell, async (t) => {
 			const vm = await boot(t, { distro: img!.file });
 			// A default route, so that the tools see "a network" and go on to install; a name server
 			// that does not answer, with the shortest timeout and one attempt (musl ignores the port

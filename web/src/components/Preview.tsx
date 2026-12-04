@@ -27,7 +27,7 @@
 //   iOS does not zoom.
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { KW } from "../kw.ts";
-import { browserAt, browserGo, browserNav, browserReload, parseAddress, previewReady, previewUrl, useBrowser } from "../preview.ts";
+import { approvePreview, browserAt, browserGo, browserNav, browserReload, parseAddress, previewReady, previewUrl, useBrowser, usePreviewTrust } from "../preview.ts";
 import { useWm, wm } from "../wm.ts";
 import { ExternalIcon, PreviewIcon, RebootIcon } from "./icons.tsx";
 
@@ -46,6 +46,8 @@ export function Browser({ id }: { id: string }) {
 	const frame = useRef<HTMLIFrameElement>(null);
 	const pressed = useRef(0);
 	const port = b?.port ?? 0;
+	const trusted = usePreviewTrust(port);
+	const tabTrusted = usePreviewTrust(b?.here.port ?? 0);
 
 	useEffect(() => {
 		if (!port) return;
@@ -85,8 +87,8 @@ export function Browser({ id }: { id: string }) {
 	if (!b) return null;
 	const { here } = b;
 	const ids = { frame: `${id}-frame`, reload: `${id}-reload`, port: `${id}-port`, tab: `${id}-tab` };
-	const src = wait === null ? previewUrl(b.port, b.path) : "";
-	const tabUrl = wait === null ? previewUrl(here.port, here.path) : "";
+	const src = wait === null && trusted ? previewUrl(b.port, b.path) : "";
+	const tabUrl = wait === null && tabTrusted ? previewUrl(here.port, here.path) : "";
 
 	/** Where the page is now, from the iframe's location (same-origin only), into the store. */
 	const readLoc = () => {
@@ -165,7 +167,12 @@ export function Browser({ id }: { id: string }) {
 				{src
 					? <iframe key={nav} ref={frame} id={ids.frame} src={src} data-kw-preview={`${previewUrl(here.port, "")}/`} title={`The guest's port ${here.port}`}
 						className="absolute inset-0 h-full w-full border-0" allow="fullscreen" onLoad={onLoad} />
-					: <p className="absolute inset-0 bg-bg p-4 font-mono text-[12px] text-muted">{wait}</p>}
+					: <div className="absolute inset-0 bg-bg p-4 text-sm text-muted">
+						{wait ?? <><p className="mb-3">Open this port only if you trust its content. It can interact with the Unkernel page.</p>
+							<button type="button" className="rounded border border-line px-3 py-1.5 text-fg hover:bg-ink/8" onClick={(e) => {
+								if (e.nativeEvent.isTrusted) approvePreview(port);
+							}}>{`Trust and open port ${port}`}</button></>}
+					</div>}
 			</div>
 		</div>
 	);

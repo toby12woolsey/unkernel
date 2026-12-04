@@ -44,14 +44,16 @@ type FromDoc =
 
 let chan: BroadcastChannel | null = null;
 let getVm: () => GuestConnector | null = () => null;
+let allowed: (port: number) => boolean = () => false;
 const socks = new Map<string, Sock>();
 
 const post = (m: object) => { try { chan?.postMessage(m); } catch { /* closed */ } };
 const wake = (s: Sock) => { const w = s.wake; s.wake = null; w?.(); };
 
 /** Answer the preview documents' WebSockets for this vmId (once per page; preview.ts). */
-export function serveWebSockets(vmId: string, handle: () => GuestConnector | null): void {
+export function serveWebSockets(vmId: string, handle: () => GuestConnector | null, authorize: (port: number) => boolean): void {
 	getVm = handle;
+	allowed = authorize;
 	if (chan || typeof BroadcastChannel !== "function") return;
 	chan = new BroadcastChannel(`kw-vm-${vmId}`);
 	chan.onmessage = (e: MessageEvent<FromDoc | null>) => onDoc(e.data);
@@ -107,6 +109,7 @@ async function open(d: Extract<FromDoc, { t: "ws-open" }>) {
 	const vm = getVm();
 	const fail = (message: string) => post({ t: "ws-error", id, message });
 	if (!Number.isInteger(d.port) || d.port < 1 || d.port > 65535 || typeof d.path !== "string" || !d.path.startsWith("/")) return fail("a bad WebSocket request");
+	if (!allowed(d.port)) return fail("this guest port has not been approved for preview");
 	if (!vm || typeof vm.connect !== "function") return fail("the kernel is not running: reboot it, then reload the preview");
 	if (socks.size >= MAX_SOCKETS) return fail(`too many WebSockets into the guest (at most ${MAX_SOCKETS} at once)`);
 	const s: Sock = { abort: new AbortController(), ws: null, credits: CREDITS, wake: null, dropped: false };

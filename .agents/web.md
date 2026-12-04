@@ -2491,13 +2491,14 @@ option.
   `/vm-sw.js` is `no-cache`, and the worker registers with
   `updateViaCache: "none"`. In `pnpm dev`, Vite serves `public/` and Nitro
   the handler; both carry COOP/COEP.
-- Limits: same-origin and trusted content only, since the guest's pages can
-  script the unkernel page (`parent.KW`). A sandbox without
+- Each guest port needs approval in the Browser window for the current VM.
+  The HTTP and WebSocket relays reject unapproved ports. An approved guest
+  page can script the same-origin Unkernel page. A sandbox without
   `allow-same-origin` would take the iframe out of the worker's control. A client-side
   router sees the `/vm/<id>/<port>` prefix in `location`. WebSockets opened
   in workers, `about:blank` or `srcdoc` frames, or pages whose CSP (a
   `<meta>` one, or a header without a nonce or `'self'`) blocks the shim
-  do not reach the guest. Cookies are not set. A tab on the URL works only while the page that
+  do not reach the guest. Cookies are neither forwarded nor set. A tab on the URL works only while the page that
   owns the vmId stays open, and a reload gives a new vmId. There is no
   back-pressure beyond the 4 chunks ahead plus one per pull. A long
   stream may be cut when the browser stops a worker whose event runs for
