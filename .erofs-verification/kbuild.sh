@@ -23,7 +23,8 @@ mapfile -t series <"$patches/series"
 for i in "${!series[@]}"; do series[$i]="$patches/${series[$i]}"; done
 git -C /tmp/linux -c user.name=verification -c user.email=verification@localhost am "${series[@]}"
 make_opts=(-C /tmp/linux O=/tmp/linux-out ARCH=wasm CROSS_COMPILE=wasm64-unknown-unknown-
-	LLVM=/src/kernel/tools/fake-llvm/ REAL_LLVM=/usr/lib/llvm-22/bin/ HOSTCC=gcc)
+	LLVM=/src/kernel/tools/fake-llvm/ REAL_LLVM=/usr/lib/llvm-22/bin/
+	HOSTCC=gcc HOSTLDFLAGS=-fuse-ld=bfd)
 make "${make_opts[@]}" kw_defconfig
 grep -qx 'CONFIG_VMALLOC_FLAT=y' /tmp/linux-out/.config
 make "${make_opts[@]}" -j2 fs/erofs/decompressor.o

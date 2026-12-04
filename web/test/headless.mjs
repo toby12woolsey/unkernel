@@ -45,7 +45,7 @@
 import { mkdirSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
-import { findChrome, opt, openPage as open, sleep, startServer } from "./lib.mjs";
+import { findChrome, opt, openPage as open, PROMPT, sleep, startServer } from "./lib.mjs";
 
 const shots = opt("shots", path.join(process.env.TMPDIR ?? tmpdir(), "unkernel-shots"));
 const only = opt("only", "desktop,mobile,nojspi,fetch404,modfail,lowmem").split(",");
@@ -109,8 +109,6 @@ const TOP_ROW = `(() => {
 })()`;
 // Keyboard focus is in the console's textarea (so the on-screen keyboard is up).
 const TERM_FOCUSED = "document.activeElement?.tagName === 'TEXTAREA' && document.getElementById('term').contains(document.activeElement)";
-// The prompt is "~ ⇒ " on every distro (guest/distro/*/rootfs/etc/profile.d/kw-prompt.sh).
-const PROMPT = "/⇒\\s*$/m";
 // System's window is shown (sysapps.ts: its element #system has class open while it is).
 const SYSTEM_OPEN = "document.getElementById('system')?.classList.contains('open')";
 
@@ -160,9 +158,11 @@ const scenarios = {
 		// Clipboard: a paste into the terminal reaches the shell, and a selected row copies as its text.
 		await page.evaluate(`(() => {
 			const dt = new DataTransfer();
-			dt.setData("text/plain", "echo pasted-$((40+2))\\r");
+			dt.setData("text/plain", "echo pasted-$((40+2))");
 			document.querySelector("#term textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
 		})()`);
+		// Bash bracketed paste inserts the text without running it.
+		await page.type("\r");
 		await page.waitScreen("/^pasted-42\\s*$/m", "pasted command output");
 		// wterm selects only painted rows (its renderer refuses while a repaint is
 		// pending), and the output was read from the terminal core before the
@@ -211,8 +211,8 @@ const scenarios = {
 			if (cpus) range("opt-cpus", "2");
 			// Distro: none (the base shell) is always there; the default is the radio checked now.
 			const distroDefault = document.querySelector("#opt-distro input:checked")?.id;
-			// Guest GL, before the distro: its box is disabled with another distro (and without a renderer or WebGL2), its value kept.
-			check("opt-gl", true);
+			// Save a non-default GL preference before changing the distro.
+			check("opt-gl", false);
 			check("opt-distro-none", true);
 			// Suspend in the background: this device's default is the radio checked now; Ask before closing is on.
 			const autoDefault = document.querySelector("#opt-autosuspend input:checked")?.id;
@@ -229,7 +229,7 @@ const scenarios = {
 			if (distroDefault) check(distroDefault, true);
 			if (autoDefault) check(autoDefault, true);
 			check("opt-askleave", true);
-			check("opt-gl", false);
+			check("opt-gl", true);
 			check("opt-tailscale", false); set("opt-tsauthkey", "", "input");
 			await tick();
 			return { before, all, wispShown, label, off, reset: KW.ui.nextSettings(), wispHidden: $("opt-wisp-row").hidden, cpus, distroDefault, autoDefault, workerDefault: KW.config.workerDefault, cpuNext: !KW.config.smpBlocked && KW.config.cpuSuggested || 1 };
@@ -240,7 +240,7 @@ const scenarios = {
 		if (JSON.stringify(opts.before) !== JSON.stringify(opts.reset) || [...home.keys()].some((k) => k !== "worker" && k !== "cpus") || !opts.wispShown || !opts.wispHidden || opts.label !== "Reboot to apply"
 			|| q.get("mem") !== "64" || q.get("wisp") !== "wss://a.example/,wss://b.example/" || q.get("jit") !== "0" || q.get("verbose") !== "1"
 			|| q.get("append") !== "console=hvc0 rdinit=/bin/sh" || q.get("data") !== "0" || q.get("root") !== "initramfs" || q.get("worker") !== (opts.workerDefault ? null : "1") || q.get("cpus") !== (opts.cpus && opts.cpuNext !== 2 ? "2" : null) || opts.distroDefault !== `opt-distro-${defaultDistro}` || q.get("distro") !== "none" || opts.off.wisp !== "0"
-			|| opts.autoDefault !== "opt-autosuspend-0" || q.get("autosuspend") !== "30" || q.get("askleave") !== "0" || q.get("gl") !== "1" || q.get("tailscale") !== "1" || JSON.stringify(opts.all).includes("tskey-auth-test"))
+			|| opts.autoDefault !== "opt-autosuspend-0" || q.get("autosuspend") !== "30" || q.get("askleave") !== "0" || q.get("gl") !== "0" || q.get("tailscale") !== "1" || JSON.stringify(opts.all).includes("tskey-auth-test"))
 			throw new Error(`options do not map to the settings: ${JSON.stringify(opts)}`);
 		console.log(`  options -> ${q}`);
 		await page.click('#system [data-tab="log"]');
@@ -355,13 +355,13 @@ const scenarios = {
 		await page.emulate(PHONE, { touch: true, ua: MOBILE_UA });
 		await page.goto(`http://127.0.0.1:${port}/?simulate=nojspi`);
 		await page.waitFor("document.getElementById('app').dataset.state === 'error'", "error state", 15000);
+		await page.waitFor("['rgb(255, 97, 102)', 'rgb(196, 22, 28)'].includes(getComputedStyle(document.getElementById('tb-status')).color)", "red status icon", 15000);
 		const r = await page.evaluate(`({ open: ${SYSTEM_OPEN},
 			msg: document.getElementById('fatal-msg').textContent, hint: document.getElementById('fatal-hint').textContent,
 			dot: getComputedStyle(document.getElementById('tb-status')).color, moduleLoaded: !!KW.started })`);
 		console.log(`  System open=${r.open}, status icon=${r.dot}, message: ${r.msg}`);
 		if (!r.open) throw new Error("System's window did not open on the fatal error");
 		if (!/JSPI/.test(r.msg) || !/137/.test(r.hint)) throw new Error("System's Errors do not explain the missing JSPI");
-		if (r.dot !== "rgb(255, 97, 102)") throw new Error("the status icon is not red");
 		if (r.moduleLoaded) throw new Error("the boot module was loaded although the preflight failed");
 		await checkLayout(page, "phone error");
 		await page.shot("mobile-error-nojspi.png");

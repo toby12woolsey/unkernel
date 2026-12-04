@@ -1,8 +1,9 @@
 FROM ubuntu:24.04 AS erofs-kbuild
 COPY kernel/ /src/kernel/
 COPY .erofs-verification/kbuild.sh /tmp/kbuild.sh
-RUN ( timeout 420 bash /tmp/kbuild.sh || printf 'Wasm Kbuild verification stopped with status %s\n' "$?" ) > /tmp/kbuild-results.txt 2>&1 \
- && tail -45 /tmp/kbuild-results.txt
+RUN status=0; timeout 420 bash /tmp/kbuild.sh > /tmp/kbuild-results.txt 2>&1 || status=$?; \
+    tail -45 /tmp/kbuild-results.txt; \
+    exit "$status"
 
 FROM debian:bookworm-slim AS erofs-verification
 RUN apt-get update \

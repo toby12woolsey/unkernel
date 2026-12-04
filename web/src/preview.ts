@@ -61,15 +61,15 @@ let attached: () => void = () => {};
 const attachedP = new Promise<void>((r) => { attached = r; });
 let active = 0;
 const waiting: Array<() => void> = [];
-const approvedPorts = createStore(new Set<number>());
+const approvedPorts = createStore({ ports: new Set<number>() });
 
-const allowed = (port: number) => approvedPorts.get().has(port);
+const allowed = (port: number) => approvedPorts.get().ports.has(port);
 export const usePreviewTrust = (port: number) => useSyncExternalStore(approvedPorts.subscribe, () => allowed(port));
 
 /** Allow this port's same-origin content for the current VM. */
 export function approvePreview(port: number): void {
 	if (vm && Number.isInteger(port) && port > 0 && port <= 65535)
-		approvedPorts.set((ports) => new Set([...ports, port]));
+		approvedPorts.set(({ ports }) => ({ ports: new Set([...ports, port]) }));
 }
 
 /** The preview URL of a guest port on this page's kernel. */
@@ -81,7 +81,7 @@ export const previewUrl = (port: number, path = "/"): string => `/vm/${vmId}/${p
  * worker and picks the vmId.
  */
 export function attachPreview(handle: GuestFetcher | null): void {
-	if (handle !== vm) approvedPorts.set(new Set());
+	if (handle !== vm) approvedPorts.set({ ports: new Set() });
 	vm = handle;
 	if (!handle) closeWebSockets();
 	if (!handle || vmId) return;
