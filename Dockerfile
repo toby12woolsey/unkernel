@@ -71,7 +71,7 @@ RUN KW_LOCAL=1 KW_DEFAULT_DISTRO=ubuntu KW_WISP="$KW_WISP" KW_UBUNTU_APT_PROXY=1
 
 
 FROM build AS checks
-RUN pnpm typecheck && pnpm typecheck:web \
+RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
  && node --test web/test/open.test.ts web/test/desktop.test.ts web/test/autosuspend.test.ts web/test/ubuntu-apt.test.ts \
  && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty \
  && UNKERNEL_TEST_CONCURRENCY=2 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects' --test-skip-pattern='2 GiB' test/api.test.ts

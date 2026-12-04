@@ -10,8 +10,11 @@ jc.Jit(@This())`). `tier.run` enters the compiled code. Built with
 decoded ops, pc and cpu-relative offsets, uses MVP instructions plus
 memory64 and, where the host compiles it (`kw_host_jit_caps` bit 5,
 `jc.cap_simd`), fixed-width SIMD, and where its relaxed multiply-adds are
-fused (bit 6, `jc.cap_fma`, `jc.fma_ok`) `relaxed_madd`/`relaxed_nmadd`;
-every module starts with the `cpu == 0` early return of the compile window.
+fused (bit 6, `jc.cap_fma`, `jc.fma_ok`) `relaxed_madd`/`relaxed_nmadd`.
+With bit 10 (`jc.cap_wide_mul`), UMULH and SMULH take the high word of
+`i64.mul_wide_u` and `i64.mul_wide_s`. Otherwise they use 32-bit partial
+products. Every module starts with the `cpu == 0` early return of the
+compile window.
 
 What is translated:
 
@@ -23,12 +26,12 @@ What is translated:
 | `branch.zig` | side exits, terminators, b_f/bl_f, br/blr, goto; the region hooks `selfLoop`, `targets`, `memberTail`, `indirect` |
 | `generic.zig` | frequent `generic` ops inline: FP/general moves, MOVI, DUP, UMOV, INS, vector logic, MRS of FPCR/FPSR/NZCV/DCZID, FCMP, scalar FP arithmetic and conversions with fast paths, loads into XZR |
 | `atomic.zig` | exclusives, LDAR/STLR, LSE LD<op>/SWP/CAS, CLREX, barriers, DC ZVA |
-| `vec.zig` | with SIMD: integer AdvSIMD, AdvSIMD FP fast paths, permutes, LD1/ST1 and V-register pairs, AES, PMULL, SHA1, SHA256, SHA512 |
+| `vec.zig` | with SIMD: integer AdvSIMD, AdvSIMD FP fast paths, permutes, LD1-4/ST1-4 (multiple structures), LD1/ST1 single lane, LD1R, V-register pairs, AES, PMULL, SHA1, SHA256, SHA512 |
 | `emit.zig` | the core's hooks, family dispatch, `generic` calls |
 | `common.zig` | locals, slot access, `Use` helpers |
 | `kindtest.zig`, `tests.zig` | test helpers and the core's tests |
 
-The other `generic` ops (LD2-4/ST2-4, the rest of AdvSIMD
+The other `generic` ops (LD2-4/ST2-4 single lane and replicate, the rest of AdvSIMD
 (also all of it without SIMD), other system ops, exclusive pairs, CASP,
 SHA3, FP off its fast path) are calls of the reference interpreter through the
 kernel's function table (Generic ops, below); a host without the table
@@ -274,7 +277,8 @@ memset are the main users.
 
 **Scalar FP fast paths** (`fpFast`, `fpToInt`): FADD, FSUB, FMUL, FDIV, FSQRT,
 FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB (S, D), SCVTF, UCVTF
-(W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
+(W/X, or S/D as the scalar AdvSIMD form, to S/D), FCVTZS, FCVTZU (S/D to
+W/X, or to S/D), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
 FABS, FNEG (register), FMOV (immediate) and FCSEL need no slow path. The
 arithmetic fast path needs FPCR.RMode = nearest. Contiguous scalar FCVT
@@ -406,10 +410,11 @@ exactly that meaning.
   decode on numbered bytes, so they are the reference's by construction.
   TBL/TBX: `i8x16.swizzle` per table register on the index minus 16 j
   (swizzle gives 0 from 16 on, TBL's rule), TBX a bitselect.
-- **Loads and stores.** LD1/ST1 (1-4 registers, one lane), LD1R,
-  LDP/STP/LDNP/STNP of S, D and Q: one TLB check over the whole access
-  (else handed back), then v128 loads and stores, writeback last. LD2-4/
-  ST2-4 are calls.
+- **Loads and stores.** LD1-4/ST1-4 (multiple structures, 1-4 registers),
+  LD1/ST1 (one lane), LD1R, LDP/STP/LDNP/STNP of S, D and Q: one TLB check
+  over the whole access (else handed back), then v128 loads and stores
+  (with byte shuffles for LD2-4/ST2-4), writeback last. LD2-4/ST2-4 single
+  lane and replicate are calls.
 - **AES.** Table lookups in `jc.AesTab` (cpu-relative, filled from core.aes
   by `jitcore.init`). AESE/AESD do AddRoundKey and leave the state pending
   in a v128 scratch (`vec.Ext`); if the next op is AESMC (AESIMC) of that

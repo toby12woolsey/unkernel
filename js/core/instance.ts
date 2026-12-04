@@ -157,6 +157,16 @@ export interface CreateKernelOptions {
 	 */
 	jit?: boolean;
 	/**
+	 * Guest address-space layout randomisation (ASLR): true appends
+	 * `kw.aslr=1` to the command line, which the bundled initramfs reads
+	 * (kernel.randomize_va_space 2, Linux's default). Default false: it
+	 * boots with ASLR off (0), so a program gets the same addresses in
+	 * every run, which kwemu runs faster (it reuses code compiled by
+	 * earlier processes) and more evenly. A kernel booted without the
+	 * bundled initramfs keeps Linux's default (on).
+	 */
+	aslr?: boolean;
+	/**
 	 * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
 	 * platform that starts CPU threads (Platform.spawnCpu: Node, and browsers
@@ -1264,8 +1274,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		await closeDisks(owned);
 		throw new BootError("boot", `at most ${MAX_BLOCK_DEVICES} block devices are supported (${disks.length} given, including the distro if present)`);
 	}
-	const cmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
-		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init");
+	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init"))
+		+ (opts.aslr ? " kw.aslr=1" : "");
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;
