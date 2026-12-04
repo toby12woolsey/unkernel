@@ -1,3 +1,15 @@
+FROM debian:bookworm-slim AS erofs-verification
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev liblz4-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /proof
+COPY .erofs-verification/ ./
+RUN gcc -std=gnu11 -Werror=implicit-function-declaration -O2 original.c -llz4 -o original \
+ && gcc -std=gnu11 -Werror=implicit-function-declaration -O2 patched.c -llz4 -o patched \
+ && ./original baseline > erofs-results.txt \
+ && ./patched patched >> erofs-results.txt \
+ && cat erofs-results.txt
+
 FROM node:26.14.0-bookworm-slim AS build
 
 RUN apt-get update \
@@ -45,6 +57,7 @@ FROM node:26.14.0-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 COPY --from=build /src/web/.output/ ./
+COPY --from=erofs-verification /proof/erofs-results.txt /tmp/erofs-results.txt
 USER node
 EXPOSE 3000
 CMD ["node", "server/index.mjs"]
