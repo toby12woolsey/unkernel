@@ -449,11 +449,11 @@ test("a snapshot accepts identical read-only distro bytes at a new location", as
 	const image = new Uint8Array(128 * 1024);
 	new DataView(image.buffer).setUint32(1024, 0xe0f5e1e2, true);
 	image.set(new TextEncoder().encode("kwroot"), 1024 + 64);
-	const open = (bytes: Uint8Array, stamp: string) => DistroDisk.open({
+	const open = (bytes: Uint8Array, stamp?: string) => DistroDisk.open({
 		size: bytes.length,
 		read(off, views) { for (const v of views) { v.set(bytes.subarray(off, off + v.length)); off += v.length; } },
 		write() { throw new Error("read-only"); },
-		snapshotState: () => ({ stamp, name: stamp, identity: stamp, gen: 0 }),
+		snapshotState: stamp === undefined ? undefined : () => ({ stamp, name: stamp, identity: stamp, gen: 0 }),
 	});
 	const original = await open(image, "file stamp");
 	const { state, done } = original.snapshotSeal();
@@ -462,6 +462,10 @@ test("a snapshot accepts identical read-only distro bytes at a new location", as
 	const changed = image.slice();
 	changed[90 * 1024] = 1;
 	assert.match((await verifySnapshotDisks([state], [await open(changed, "updated HTTP stamp")]))!, /different distro contents/);
+	const unstamped = await open(image);
+	assert.equal(await verifySnapshotDisks([state], [unstamped]), null);
+	image[96 * 1024] = 2;
+	assert.match((await verifySnapshotDisks([state], [unstamped]))!, /different distro contents/);
 });
 
 test("a stalled distro read cannot keep a checkpoint or cleanup waiting", async (t) => {

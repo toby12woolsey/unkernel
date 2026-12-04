@@ -261,11 +261,17 @@ const diskName = (i: number) => `wd${String.fromCharCode(97 + i)}`;
 
 /**
  * Why `disks` cannot resume `saved` (a snapshot's disks), or null if they
- * can: the same number of disks, each with the same identity, write
- * generation and stamp. A disk that changed after the snapshot would not match the
- * restored kernel's caches (its file systems would be corrupted).
+ * can: the same number of disks, each with the same identity and write
+ * generation, and a matching stamp or distro digest. The saved kernel's
+ * file-system caches depend on the disk contents.
  */
 export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDevice[]): string | null {
+	return compareSnapshotDisks(saved, disks);
+}
+
+type VerifiedContent = Pick<DiskSnapshotState, "stamp" | "contentDigest">;
+
+function compareSnapshotDisks(saved: DiskSnapshotState[], disks: BlockDevice[], verified?: Map<number, VerifiedContent>): string | null {
 	for (let i = 0; i < Math.max(saved.length, disks.length); i++) {
 		const s = saved[i], d = disks[i];
 		if (!d) return `disk ${diskName(i)} (${s!.name}) is missing: the snapshot has ${saved.length} disk(s), ${disks.length} given`;
@@ -281,12 +287,15 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 			return `disk ${diskName(i)} (${now.name}) is not the disk of the snapshot (${s.name})`;
 		if (now.gen !== s.gen)
 			return `disk ${diskName(i)} (${now.name}) was written after the snapshot (generation ${now.gen}, the snapshot has ${s.gen})`;
-		const contentMatch = d instanceof DistroDisk && s.contentDigest && now.contentDigest && now.contentDigest === s.contentDigest;
-		if (d instanceof DistroDisk && s.contentDigest && now.contentDigest && !contentMatch)
-			return `disk ${diskName(i)} (${now.name}) has different distro contents from the snapshot`;
-		if (d instanceof DistroDisk && s.contentDigest && !now.contentDigest && s.stamp === undefined && now.stamp === undefined)
-			return `disk ${diskName(i)} (${now.name}) could not verify the distro contents`;
-		if (!contentMatch && (now.stamp ?? "") !== (s.stamp ?? ""))
+		if (d instanceof DistroDisk && s.contentDigest) {
+			const check = verified?.get(i);
+			const digest = (check?.stamp === now.stamp ? check?.contentDigest : undefined) ?? now.contentDigest;
+			if (digest === s.contentDigest) continue;
+			if (digest) return `disk ${diskName(i)} (${now.name}) has different distro contents from the snapshot`;
+			if (s.stamp === undefined && now.stamp === undefined)
+				return `disk ${diskName(i)} (${now.name}) could not verify the distro contents`;
+		}
+		if ((now.stamp ?? "") !== (s.stamp ?? ""))
 			return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
 	}
 	return null;
@@ -294,18 +303,21 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 
 /** Verify a distro supplied from a different source before checking its snapshot state. */
 export async function verifySnapshotDisks(saved: DiskSnapshotState[], disks: BlockDevice[]): Promise<string | null> {
+	const verified = new Map<number, VerifiedContent>();
 	for (const [i, disk] of disks.entries()) {
 		const s = saved[i];
 		if (!(disk instanceof DistroDisk) || !s?.contentDigest) continue;
 		const now = disk.snapshotState();
 		if (now.identity !== s.identity || now.contentDigest || now.stamp !== undefined && now.stamp === s.stamp) continue;
 		try {
-			if (!await disk.verifySnapshotContent()) throw new Error("SHA-256 is unavailable");
+			const contentDigest = await disk.verifySnapshotContent();
+			if (!contentDigest) throw new Error("SHA-256 is unavailable");
+			verified.set(i, { stamp: now.stamp, contentDigest });
 		} catch (e) {
 			throw new Error(`disk ${diskName(i)} (${now.name}) could not verify the distro contents: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 	}
-	return snapshotDiskMismatch(saved, disks);
+	return compareSnapshotDisks(saved, disks, verified);
 }
 
 const PAGE = 4096;

@@ -12,8 +12,8 @@
 // machine snapshots: the file system type, size, superblock UUID and label,
 // and a hash of the first 64 KiB (superblock and the metadata after it),
 // read once at open. The underlying disk's stamp (a file's size and mtime,
-// an HTTP image's URL, size and ETag) is checked too, so a snapshot is
-// refused on restore with another image, or the same file rebuilt.
+// an HTTP image's URL, size and ETag) is checked too. A complete digest can
+// also validate identical bytes from a different source.
 //
 // The distro header: guest/lib/image.sh writes one into the first 1024
 // bytes of an erofs image, which erofs (and ext4) leave unused (the
@@ -140,7 +140,7 @@ export class DistroDisk implements BlockDevice {
 	readonly readOnly = true;
 	readonly flags = F_RO;
 	readonly blockSize?: number;
-	#digest?: { stamp: string | undefined; value: string };
+	#digest?: { stamp: string; value: string };
 	#checking: Promise<string | undefined> | null = null;
 
 	/** @internal Use DistroDisk.open(). */
@@ -222,7 +222,7 @@ export class DistroDisk implements BlockDevice {
 		const value = `sha256-chunks-4m:${hex(new Uint8Array(await subtle.digest("SHA-256", parts)))}`;
 		signal.throwIfAborted();
 		if (stampOf(this.inner)?.stamp !== stamp) throw new Error("the distro changed while it was being checked");
-		this.#digest = { stamp, value };
+		if (stamp !== undefined) this.#digest = { stamp, value };
 		return value;
 	}
 
