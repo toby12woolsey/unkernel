@@ -1,0 +1,115 @@
+From: Unkernel contributors <unkernel-contributors@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:00:00 +0000
+Subject: [PATCH] erofs: bounce LZ4 pages with flat vmalloc
+
+Flat vmalloc cannot map non-contiguous page vectors. Copy LZ4
+input and output through linear buffers where needed. Preserve
+the direct and contiguous fast paths.
+
+diff --git a/fs/erofs/decompressor.c b/fs/erofs/decompressor.c
+--- a/fs/erofs/decompressor.c
++++ b/fs/erofs/decompressor.c
+@@ -6,6 +6,7 @@
+  */
+ #include "compress.h"
+ #include <linux/lz4.h>
++#include <linux/slab.h>
+ 
+ static int z_erofs_load_lz4_config(struct super_block *sb,
+ 			    struct erofs_super_block *dsb, void *data, int size)
+@@ -95,12 +96,14 @@
+ 			*maptype = 0;
+ 			return inpage;
+ 		}
+-		kunmap_local(inpage);
+-		src = erofs_vm_map_ram(rq->in, rq->inpages);
+-		if (!src)
+-			return ERR_PTR(-ENOMEM);
+-		*maptype = 1;
+-		return src;
++		if (!IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
++			kunmap_local(inpage);
++			src = erofs_vm_map_ram(rq->in, rq->inpages);
++			if (!src)
++				return ERR_PTR(-ENOMEM);
++			*maptype = 1;
++			return src;
++		}
+ 	}
+ 	/*
+ 	 * Then, deal with in-place I/Os. The reasons why in-place I/O is useful
+@@ -113,7 +116,7 @@
+ 	 */
+ 	oend = rq->pageofs_out + rq->outputsize;
+ 	omargin = PAGE_ALIGN(oend) - oend;
+-	if (!rq->partial_decoding && may_inplace &&
++	if (rq->inplace_io && !rq->partial_decoding && may_inplace &&
+ 	    omargin >= LZ4_DECOMPRESS_INPLACE_MARGIN(rq->inputsize)) {
+ 		for (i = 0; i < rq->inpages; ++i)
+ 			if (rq->out[rq->outpages - rq->inpages + i] !=
+@@ -126,8 +129,8 @@
+ 		}
+ 	}
+ 	/*
+-	 * If in-place decompression can't be applied, copy compressed data that
+-	 * may potentially overlap during decompression to a per-CPU buffer.
++	 * Copy compressed data that may overlap the output, or whose pages a
++	 * flat vmalloc kernel cannot join, to a per-CPU buffer.
+ 	 */
+ 	src = z_erofs_get_gbuf(rq->inpages);
+ 	if (!src) {
+@@ -168,7 +171,7 @@
+ }
+ 
+ static const char *__z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq,
+-					    u8 *dst)
++					    u8 *dst, bool bounced)
+ {
+ 	bool may_inplace = false;
+ 	unsigned int inputmargin;
+@@ -184,7 +187,7 @@
+ 		kunmap_local(headpage);
+ 		return reason;
+ 	}
+-	may_inplace = !((rq->pageofs_in + rq->inputsize) &
++	may_inplace = !bounced && !((rq->pageofs_in + rq->inputsize) &
+ 			(rq->sb->s_blocksize - 1));
+ 
+ 	inputmargin = rq->pageofs_in;
+@@ -241,6 +244,12 @@
+ 		if (ret > 0) {
+ 			dst = page_address(*rq->out);
+ 			dst_maptype = 1;
++		} else if (IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
++			/* LZ4 needs a linear output window, even on flat kernels. */
++			dst = kmalloc(rq->pageofs_out + rq->outputsize, rq->gfp);
++			if (!dst)
++				return ERR_PTR(-ENOMEM);
++			dst_maptype = 3;
+ 		} else {
+ 			dst = erofs_vm_map_ram(rq->out, rq->outpages);
+ 			if (!dst)
+@@ -248,8 +257,21 @@
+ 			dst_maptype = 2;
+ 		}
+ 	}
+-	reason = __z_erofs_lz4_decompress(rq, dst);
+-	if (!dst_maptype)
++	reason = __z_erofs_lz4_decompress(rq, dst, dst_maptype == 3);
++	if (dst_maptype == 3) {
++		unsigned int i, pos = rq->pageofs_out, off = pos;
++		unsigned int left = reason ? 0 : rq->outputsize;
++
++		for (i = 0; left; ++i) {
++			unsigned int len = min_t(unsigned int, left, PAGE_SIZE - off);
++
++			memcpy_to_page(rq->out[i], off, dst + pos, len);
++			pos += len;
++			left -= len;
++			off = 0;
++		}
++		kfree(dst);
++	} else if (!dst_maptype)
+ 		kunmap_local(dst);
+ 	else if (dst_maptype == 2)
+ 		vm_unmap_ram(dst, rq->outpages);
