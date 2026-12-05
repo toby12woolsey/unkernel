@@ -41,6 +41,7 @@ class FakeDir implements OpfsDiskDir {
 	opens = 0;
 	quota = Infinity;
 	failFlush = false;
+	beforeRead?: (buf: Uint8Array, at: number) => void;
 
 	async list(): Promise<string[]> {
 		return [...this.files.keys()];
@@ -73,6 +74,7 @@ class FakeDir implements OpfsDiskDir {
 		return {
 			read: (buf, { at }) => {
 				live();
+				this.beforeRead?.(buf, at);
 				const n = Math.max(0, Math.min(buf.length, f.data.length - at));
 				buf.set(f.data.subarray(at, at + n));
 				return n;
@@ -191,6 +193,36 @@ test("reads and writes across an extent boundary and over several views", async 
 	// 512-byte writes need no read-modify-write.
 	await d.write(E + 512, [fill(9, 512)]);
 	assert.deepEqual((await rd(d, E, B)).subarray(0, 1536), Uint8Array.from([...fill(1, 512), ...fill(9, 512), ...fill(1, 512)]));
+});
+
+test("read: a shared guest buffer gets one retry in ordinary memory after InvalidStateError", async () => {
+	const { dir, d } = await fresh();
+	const off = 4104 * 512;
+	const data = fill(0xa5, 512);
+	await d.write(off, [data]);
+	const page = new Uint8Array(new SharedArrayBuffer(B + 2)).fill(0xff);
+	const view = page.subarray(1, -1);
+	const attempts: Array<[number, boolean]> = [];
+	dir.beforeRead = (buf, at) => {
+		const shared = !(buf.buffer instanceof ArrayBuffer);
+		attempts.push([at, shared]);
+		if (shared) throw named("InvalidStateError", "Failed to read from file");
+	};
+	await d.read(off, [view]);
+	assert.deepEqual(attempts, [[off, true], [off, false], [off + data.length, false]]);
+	assert.deepEqual(view.slice(0, data.length), data);
+	assert.deepEqual(view.slice(data.length), fill(0, B - data.length), "zero-fill the tail past EOF");
+	assert.equal(page[0], 0xff);
+	assert.equal(page[B + 1], 0xff);
+
+	attempts.length = 0;
+	dir.beforeRead = (buf, at) => {
+		attempts.push([at, !(buf.buffer instanceof ArrayBuffer)]);
+		throw named("InvalidStateError", "Failed to read from file");
+	};
+	assert.throws(() => d.read(off, [view]), { name: "InvalidStateError", message: "Failed to read from file" });
+	assert.deepEqual(attempts, [[off, true], [off, false]], "a persistent failure still reaches the caller");
+	await d.close();
 });
 
 test("handles open lazily: a miss returns a promise, and requests on one extent keep their order", async () => {

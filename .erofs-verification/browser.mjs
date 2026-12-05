@@ -8,7 +8,7 @@ const port = 19482;
 const guestPort = 8230;
 const origin = `http://127.0.0.1:${port}`;
 const server = await startServer({ port });
-const page = await openPage("ubuntu-recheck");
+let page = await openPage("ubuntu-recheck");
 const evalCall = (fn, ...args) => page.evaluate(`(${fn})(...${JSON.stringify(args)})`);
 try {
 	await page.emulate({ width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -77,6 +77,32 @@ try {
 	await page.click("[data-test-preview-approve]");
 	await page.waitFor(`document.getElementById('preview-frame')?.contentDocument?.body?.textContent.includes(${JSON.stringify(response)})`, "approved preview");
 	console.log("PASS browser preview refuses the request, then renders the guest page after approval");
+
+	await page.close();
+	page = await openPage("ubuntu-opfs");
+	const opfsUrl = `${origin}/?distro=ubuntu&worker=1&cpus=2&mem=512&datastore=opfs&autosuspend=0&display=0`;
+	await page.emulate({ width: 440, height: 874, deviceScaleFactor: 3, mobile: true }, { touch: true });
+	for (const seeded of [true, false]) {
+		await page.goto(opfsUrl);
+		await page.waitFor("KW?.vm && document.getElementById('app').dataset.state === 'running'", "Ubuntu SMP worker with data disk");
+		const disk = await evalCall(() => KW.vm.disks.find((d) => d.kind === "data"));
+		assert.equal(disk?.persistent, true);
+		assert.equal(disk.backend, "opfs");
+		assert.equal(disk.seeded, seeded);
+		const io = await evalCall((seeded) => KW.vm.exec("/bin/sh", ["-c", [
+			"set -e",
+			"test \"$(grep -c '^processor' /proc/cpuinfo)\" -eq 2",
+			"grep -q '^/dev/wdb /data ext4 ' /proc/mounts",
+			// Sector 4104 is the 4 KiB allocation bitmap of the first ext4 block group.
+			"dd if=/dev/wdb of=/dev/null bs=4096 skip=513 count=1 status=none",
+			seeded ? "echo opfs-kept > /data/verify-wdb.txt" : "cat /data/verify-wdb.txt",
+			"if dmesg | grep -Ei 'I/O error.*wdb|EXT4-fs error.*wdb'; then exit 1; fi",
+		].join("\n")], { user: "root", signal: AbortSignal.timeout(30000) }), seeded);
+		assert.equal(io.exitCode, 0, io.stderr + io.stdout);
+		if (seeded) assert.equal(await page.evaluate("KW.vm.sync({ timeout: 15000 })"), true);
+		else assert.equal(io.stdout.trim(), "opfs-kept");
+	}
+	console.log("PASS Ubuntu SMP reads the OPFS data disk and keeps a file across reload");
 } finally {
 	await page.close();
 	await server.kill();

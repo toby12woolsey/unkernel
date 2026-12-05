@@ -558,7 +558,20 @@ export class OpfsDisk implements BlockDevice {
 			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
 				const sub = v.subarray(s, e);
 				const run = (f: OpfsSyncFile | null) => {
-					const n = f ? readAll(f, sub, at) : 0;
+					let n = 0;
+					if (f) {
+						try {
+							n = readAll(f, sub, at);
+						} catch (err) {
+							if (sub.buffer instanceof ArrayBuffer || (err as Error)?.name !== "InvalidStateError") throw err;
+							// WebKit can throw InvalidStateError from its file read. Retry the same
+							// offset once with an ordinary buffer before failing the guest request.
+							const retry = new Uint8Array(sub.length);
+							n = readAll(f, retry, at);
+							sub.set(retry.subarray(0, n));
+							this.log(`[host] ${this.name}: recovered a read at ${x * this.extent + at} using an ordinary buffer`);
+						}
+					}
 					if (n < sub.length) sub.fill(0, n);
 				};
 				const r = this.#serial(x, () => {
