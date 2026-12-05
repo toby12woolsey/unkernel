@@ -221,7 +221,9 @@ names the member a region left from.
   both, `member_op` the low 16 bits of each member's op index.
 - **Membership.** When a block gets hot, `compile` takes it, the members
   of an open region of the same virtual page that has room (that region
-  is replaced), the blocks of that page that could be members and have
+  is replaced; with chaining, only regions with one live home or stale
+  code in the block's slot qualify),
+  the blocks of that page that could be members and have
   counted at least a quarter of the threshold (`pageWarm`, which probes
   every pc of the page; without it most of them got hot later, one at a
   time, and each compiled the region again to join it), then
