@@ -82,8 +82,11 @@ async function diskHandle(id: string, create: boolean): Promise<DirHandle | null
 }
 
 /** An OpfsDiskDir over a directory handle (files opened with createSyncAccessHandle()). */
-export function opfsDir(h: DirHandle): OpfsDiskDir {
+export function opfsDir(h: DirHandle, reopen?: () => Promise<DirHandle>): OpfsDiskDir {
 	return {
+		async refresh() {
+			if (reopen) h = await reopen();
+		},
 		async list() {
 			const out: string[] = [];
 			for await (const n of h.keys()) out.push(n);
@@ -118,7 +121,11 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 export async function opfsDiskDir(id: string): Promise<OpfsDiskDir> {
 	const why = opfsDiskBlocker();
 	if (why) throw new OpfsUnavailableError(why);
-	return opfsDir((await diskHandle(id, true))!);
+	return opfsDir((await diskHandle(id, true))!, async () => {
+		const h = await diskHandle(id, false);
+		if (!h) throw new DOMException(`OPFS ${ROOT}/${id} disappeared`, "NotFoundError");
+		return h;
+	});
 }
 
 /**

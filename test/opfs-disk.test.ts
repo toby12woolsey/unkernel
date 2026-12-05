@@ -36,6 +36,7 @@ const named = (name: string, msg: string) => Object.assign(new Error(msg), { nam
  */
 class FakeDir implements OpfsDiskDir {
 	files = new Map<string, FakeFile>();
+	handles = new Map<string, OpfsSyncFile>();
 	holdOpens = false;
 	pending: Array<() => void> = [];
 	opens = 0;
@@ -58,7 +59,9 @@ class FakeDir implements OpfsDiskDir {
 			if (f.open) throw new DiskInUseError(`${name}: open elsewhere`);
 			f.open = true;
 			this.opens++;
-			return this.#handle(f);
+			const handle = this.#handle(f);
+			this.handles.set(name, handle);
+			return handle;
 		};
 		return new Promise((resolve, reject) => {
 			const go = () => { try { resolve(run()); } catch (e) { reject(e); } };
@@ -69,7 +72,7 @@ class FakeDir implements OpfsDiskDir {
 
 	#handle(f: FakeFile): OpfsSyncFile {
 		let closed = false;
-		const live = () => { if (closed) throw named("InvalidStateError", "closed"); };
+		const live = () => { if (closed) throw named("InvalidStateError", "AccessHandle is closed"); };
 		const used = () => { let n = 0; for (const x of this.files.values()) n += x.data.length; return n; };
 		return {
 			read: (buf, { at }) => {
@@ -116,6 +119,7 @@ class FakeDir implements OpfsDiskDir {
 
 	release(): void { this.pending.shift()!(); }
 	releaseAll(): void { while (this.pending.length) this.release(); }
+	invalidate(...names: string[]): void { for (const name of names) this.handles.get(name)?.close(); }
 
 	/** The page or browser died: every handle is gone, and each file is as at its last flush. */
 	crash(): void {
@@ -268,6 +272,76 @@ test("discard: a wholly covered extent is deleted, a partial one zeroed inside t
 	assert.deepEqual(await rd(d, 3 * E, B), fill(0));
 	await d.write(E + B, [fill(4)]); // a deleted extent comes back on a write
 	assert.deepEqual(await rd(d, E, 2 * B), Uint8Array.from([...fill(0), ...fill(4)]));
+});
+
+test("a closed extent reopens for a write and keeps earlier writes and request order", async () => {
+	const { dir, d } = await fresh(4 * 1024 * MiB);
+	const off = 3932392 * 512;
+	await d.write(off - B, [fill(1)]);
+	dir.invalidate("e240");
+	const bytes = new Uint8Array(new SharedArrayBuffer(B)).fill(2);
+	const first = d.write(off, [bytes]);
+	assert.ok(first instanceof Promise);
+	bytes.fill(3);
+	const second = d.write(off + B / 2, [fill(4, B / 2)]);
+	await Promise.all([first, second]);
+	dir.invalidate("e240");
+	await d.flush();
+	d.close();
+	const again = await OpfsDisk.open(dir, { name: "kwdisk:test", ...quiet });
+	assert.deepEqual(await rd(again, off - B, 2 * B), Uint8Array.from([...fill(1), ...fill(2, B / 2), ...fill(4, B / 2)]));
+	again.close();
+});
+
+test("closed metadata and extent handles reopen for the same disk before a new generation", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	const { state, done } = d.snapshotSeal();
+	await done;
+	dir.invalidate("meta", "e0");
+	await d.write(B, [fill(2)]);
+	assert.equal(d.snapshotState().identity, state.identity);
+	assert.equal(d.gen, state.gen + 1);
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, Uint8Array.from([...fill(1), ...fill(2)]));
+	d.close();
+});
+
+test("a read can reopen an existing disk when both its extent and metadata handles close", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	dir.invalidate("meta", "e0");
+	assert.deepEqual(await rd(d, 0, B), fill(1));
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(1));
+	d.close();
+});
+
+test("a closed disk refuses to write after another opener changed its generation", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	await d.flush();
+	dir.invalidate("meta", "e0");
+	const other = await OpfsDisk.open(dir, { name: "kwdisk:test", ...quiet });
+	await other.write(0, [fill(2)]);
+	other.close();
+	await assert.rejects(async () => d.write(0, [fill(3)]), /changed while its handle was closed/);
+	assert.throws(() => d.write(E, [fill(4)]), /changed while its handle was closed/);
+	assert.deepEqual(dir.files.get("e0")!.data, fill(2));
+	assert.deepEqual(dir.extents(), [0]);
+	d.close();
+});
+
+test("a closed extent that disappeared is never recreated by a retry", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	await d.flush();
+	dir.invalidate("e0");
+	await dir.remove("e0");
+	await assert.rejects(async () => d.write(B, [fill(2)]), /extent 0 disappeared/);
+	assert.throws(() => d.write(0, [fill(3)]), /extent 0 disappeared/);
+	assert.deepEqual(dir.extents(), []);
+	d.close();
 });
 
 test("flush: only the extents written since the last flush; a crash keeps exactly what was flushed", async () => {

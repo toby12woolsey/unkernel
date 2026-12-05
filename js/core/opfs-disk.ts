@@ -83,6 +83,8 @@ export interface OpfsDiskDir {
 	 * and with a DiskInUseError if another handle has it open.
 	 */
 	open(name: string, create: boolean): Promise<OpfsSyncFile>;
+	/** Refresh the directory handle after the browser revokes access handles. The directory must still exist. */
+	refresh?(): Promise<void>;
 	/** Remove file `name` (a missing one is not an error). */
 	remove(name: string): Promise<void>;
 	/** The length of file `name` without opening it for I/O, if this directory can tell (stats only). */
@@ -230,6 +232,7 @@ function readAll(f: OpfsSyncFile, buf: Uint8Array, at: number): number {
 
 const extentName = (x: number) => `e${x}`;
 const isInUse = (e: unknown) => (e as Error)?.name === "DiskInUseError";
+const isClosedHandle = (e: unknown) => (e as Error)?.name === "InvalidStateError" && (e as Error).message === "AccessHandle is closed";
 
 /**
  * A disk in an OpfsDiskDir; see the top of this file. Make one with
@@ -259,6 +262,8 @@ export class OpfsDisk implements BlockDevice {
 	/** Detached or closed: every request fails. */
 	detached = false;
 	#meta: OpfsSyncFile | null;
+	#reopening: Promise<void> | null = null;
+	#storageLost: Error | null = null;
 	/** Extents that exist as files. */
 	#present = new Set<number>();
 	/** Open extent handles, least recently used first. */
@@ -389,6 +394,7 @@ export class OpfsDisk implements BlockDevice {
 	#check(): void {
 		if (this.detached) throw new Error(`${this.name}: detached`);
 		if (!this.complete) throw new Error(`${this.name}: not formatted`);
+		if (this.#storageLost) throw this.#storageLost;
 	}
 
 	#fail(e: unknown): void {
@@ -404,6 +410,60 @@ export class OpfsDisk implements BlockDevice {
 		const h = this.header!;
 		this.#writeHeader({ ...h, gen: h.gen + 1 });
 		this.#sealed = false;
+	}
+
+	#prepareWrite(retry = true): MaybePromise<void> {
+		if (this.#storageLost) throw this.#storageLost;
+		if (this.#reopening) return this.#reopening.then(() => this.#prepareWrite(retry));
+		try {
+			this.#touch();
+		} catch (e) {
+			if (!retry || !isClosedHandle(e)) throw e;
+			return Promise.resolve(this.#ensureLock()).then(() => this.#prepareWrite(false));
+		}
+	}
+
+	/** The browser can revoke a single extent handle or the metadata lock as well. */
+	#ensureLock(): MaybePromise<void> {
+		if (this.#reopening) return this.#reopening;
+		if (this.#storageLost) throw this.#storageLost;
+		const old = this.#meta;
+		if (!old) throw new Error(`${this.name}: closed`);
+		try {
+			old.getSize();
+			return;
+		} catch (e) {
+			if (!isClosedHandle(e)) throw e;
+		}
+		const reopening = this.#reopenMeta(old);
+		this.#reopening = reopening;
+		const clear = () => { this.#reopening = null; };
+		reopening.then(clear, clear);
+		return reopening;
+	}
+
+	async #reopenMeta(old: OpfsSyncFile): Promise<void> {
+		const expected = this.header!;
+		let next: OpfsSyncFile | undefined;
+		try {
+			await this.dir.refresh?.();
+			next = await this.dir.open(META, false);
+			const bytes = new Uint8Array(2 * SLOT);
+			const head = decodeHeader(bytes.subarray(0, readAll(next, bytes, 0)));
+			if (!head?.complete || head.uid !== expected.uid || head.gen !== expected.gen || head.seq !== expected.seq ||
+				head.size !== expected.size || head.extent !== expected.extent || head.identity !== expected.identity) {
+				throw new Error(`${this.name}: the data disk changed while its handle was closed`);
+			}
+			if (this.#meta !== old) throw new Error(`${this.name}: closed`);
+			this.#meta = next;
+			next = undefined;
+		} catch (e) {
+			const error = new Error(`${this.name}: could not reopen the data disk: ${(e as Error)?.message ?? e}`, { cause: e });
+			this.#storageLost = error;
+			throw error;
+		} finally {
+			try { next?.close(); } catch {}
+		}
 	}
 
 	// --- extents -------------------------------------------------------------
@@ -424,11 +484,13 @@ export class OpfsDisk implements BlockDevice {
 
 	/** Can a request on x run now (nothing waiting on it, its handle open or the extent absent)? */
 	#ready(x: number, create: boolean): boolean {
-		return !this.#tails.has(x) && (this.#open.has(x) || (!create && !this.#present.has(x)));
+		return !this.#reopening && !this.#tails.has(x) && (this.#open.has(x) || (!create && !this.#present.has(x)));
 	}
 
 	/** Extent x's handle: now, null for an absent extent (without create), or a promise when it must be opened. */
 	#file(x: number, create: boolean): OpfsSyncFile | null | Promise<OpfsSyncFile | null> {
+		if (this.#storageLost) throw this.#storageLost;
+		if (this.#reopening) return this.#reopening.then(() => this.#file(x, create));
 		const f = this.#open.get(x);
 		if (f) {
 			this.#open.delete(x); // most recently used last
@@ -437,6 +499,60 @@ export class OpfsDisk implements BlockDevice {
 		}
 		if (!create && !this.#present.has(x)) return null;
 		return this.#openExtent(x, create);
+	}
+
+	/** Reopen an existing extent after its access handle closed. Keep its dirty state. */
+	async #reopenExtent(x: number, old: OpfsSyncFile): Promise<OpfsSyncFile> {
+		await this.#ensureLock();
+		let next: OpfsSyncFile | undefined;
+		try {
+			next = await this.dir.open(extentName(x), false);
+			// An extent's invalidation can arrive before the metadata notification.
+			await this.#ensureLock();
+			while (this.#reopening) await this.#reopening;
+			if (this.#storageLost) throw this.#storageLost;
+			if (this.#open.get(x) !== old || !this.#meta) throw new Error(`${this.name}: closed`);
+			if (next.getSize() !== this.#sizes.get(x)) {
+				throw this.#storageLost = new Error(`${this.name}: extent ${x} changed size while its handle was closed`);
+			}
+			this.#open.delete(x);
+			this.#open.set(x, next);
+			this.stats.opens++;
+			this.log(`[host] ${this.name}: reopened extent ${x} after its access handle closed`);
+			const reopened = next;
+			next = undefined;
+			return reopened;
+		} catch (e) {
+			if ((e as Error)?.name === "NotFoundError") {
+				throw this.#storageLost = new Error(`${this.name}: extent ${x} disappeared while its handle was closed`, { cause: e });
+			}
+			throw e;
+		} finally {
+			try { next?.close(); } catch {}
+		}
+	}
+
+	/** Run one extent operation and retry once if the browser closed its handle. */
+	#useExtent(x: number, create: boolean, run: (file: OpfsSyncFile | null) => void, copyForRetry = () => run): MaybePromise<void> {
+		const use = (file: OpfsSyncFile | null): MaybePromise<void> => {
+			if (this.#storageLost) throw this.#storageLost;
+			if (!this.#meta) throw new Error(`${this.name}: closed`);
+			if (this.#reopening) return this.#reopening.then(() => use(file));
+			try {
+				run(file);
+			} catch (e) {
+				if (!file || !isClosedHandle(e)) throw e;
+				const retry = copyForRetry();
+				return this.#reopenExtent(x, file).then(async (next) => {
+					while (this.#reopening) await this.#reopening;
+					if (this.#storageLost) throw this.#storageLost;
+					if (!this.#meta) throw new Error(`${this.name}: closed`);
+					retry(next);
+				});
+			}
+		};
+		const file = this.#file(x, create);
+		return file instanceof Promise ? file.then(use) : use(file);
 	}
 
 	async #openExtent(x: number, create: boolean): Promise<OpfsSyncFile | null> {
@@ -452,18 +568,22 @@ export class OpfsDisk implements BlockDevice {
 			}
 			throw e;
 		}
-		if (!this.#meta) {
-			// Closed meanwhile: keep no handle open.
+		try {
+			while (this.#reopening) await this.#reopening;
+			if (this.#storageLost) throw this.#storageLost;
+			if (!this.#meta) throw new Error(`${this.name}: closed`);
+			const size = f.getSize();
+			this.#evict();
+			this.#open.set(x, f);
+			this.#present.add(x);
+			this.#sizes.set(x, size);
+			this.stats.opens++;
+			if (!had) this.stats.creates++;
+			return f;
+		} catch (e) {
 			try { f.close(); } catch {}
-			throw new Error(`${this.name}: closed`);
+			throw e;
 		}
-		this.stats.opens++;
-		if (!had) this.stats.creates++;
-		this.#evict();
-		this.#open.set(x, f);
-		this.#present.add(x);
-		this.#sizes.set(x, f.getSize());
-		return f;
 	}
 
 	/** Close the least recently used handles with nothing waiting on them, to stay under maxOpen. */
@@ -473,9 +593,12 @@ export class OpfsDisk implements BlockDevice {
 			if (this.#open.size < this.maxOpen) break;
 			if (this.#tails.has(x)) continue;
 			if (this.#dirty.has(x)) {
-				f.flush();
-				this.stats.extentFlushes++;
-				this.#dirty.delete(x);
+				try {
+					this.#flushExtent(x, f);
+				} catch (e) {
+					if (isClosedHandle(e)) continue; // the next guest flush must recover this extent
+					throw e;
+				}
 			}
 			f.close();
 			this.#open.delete(x);
@@ -514,6 +637,8 @@ export class OpfsDisk implements BlockDevice {
 
 	/** Remove extent x's file (it reads as zeros then). */
 	async #drop(x: number): Promise<void> {
+		while (this.#reopening) await this.#reopening;
+		if (this.#storageLost) throw this.#storageLost;
 		if (!this.#present.has(x)) return;
 		const f = this.#open.get(x);
 		if (f) {
@@ -532,11 +657,16 @@ export class OpfsDisk implements BlockDevice {
 		while (this.#tails.size) await Promise.all(this.#tails.values());
 	}
 
+	#flushExtent(x: number, f: OpfsSyncFile | null | undefined): void {
+		if (!f) throw new Error(`${this.name}: missing handle for dirty extent ${x}`);
+		f.flush();
+		this.stats.extentFlushes++;
+		this.#dirty.delete(x);
+	}
+
 	#flushDirty(): void {
 		for (const x of [...this.#dirty]) {
-			this.#open.get(x)?.flush();
-			this.stats.extentFlushes++;
-			this.#dirty.delete(x);
+			this.#flushExtent(x, this.#open.get(x));
 		}
 	}
 
@@ -549,128 +679,116 @@ export class OpfsDisk implements BlockDevice {
 
 	// --- block device --------------------------------------------------------
 
+	/** Keep the guest's buffers pinned until all extent operations have finished. */
+	#runIO(run: (submit: (r: MaybePromise<void>) => void) => void, save = false): MaybePromise<void> {
+		const waits: Promise<void>[] = [];
+		try {
+			run((r) => { if (r instanceof Promise) waits.push(r); });
+		} catch (e) {
+			if (!waits.length) {
+				if (save) this.#fail(e);
+				throw e;
+			}
+			waits.push(Promise.reject(e));
+		}
+		if (!waits.length) return;
+		this.stats.waits++;
+		return Promise.allSettled(waits).then((results) => {
+			const failed = results.find((r) => r.status === "rejected");
+			if (!failed) return;
+			if (save) this.#fail(failed.reason);
+			throw failed.reason;
+		});
+	}
+
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
 		this.#check();
 		this.stats.reads++;
-		let waits: Promise<void>[] | null = null;
-		let o = off;
-		for (const v of views) {
-			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
-				const sub = v.subarray(s, e);
-				const run = (f: OpfsSyncFile | null) => {
-					let n = 0;
-					if (f) {
-						try {
-							n = readAll(f, sub, at);
-						} catch (err) {
-							if (sub.buffer instanceof ArrayBuffer || (err as Error)?.name !== "InvalidStateError") throw err;
-							// WebKit can throw InvalidStateError from its file read. Retry the same
-							// offset once with an ordinary buffer before failing the guest request.
-							const retry = new Uint8Array(sub.length);
-							n = readAll(f, retry, at);
-							sub.set(retry.subarray(0, n));
-							this.log(`[host] ${this.name}: recovered a read at ${x * this.extent + at} using an ordinary buffer`);
+		return this.#runIO((submit) => {
+			let o = off;
+			for (const v of views) {
+				for (const [x, at, s, e] of this.#pieces(o, v.length)) {
+					const sub = v.subarray(s, e);
+					const read = (f: OpfsSyncFile | null) => {
+						let n = 0;
+						if (f) {
+							try {
+								n = readAll(f, sub, at);
+							} catch (err) {
+								if (isClosedHandle(err) || sub.buffer instanceof ArrayBuffer || (err as Error)?.name !== "InvalidStateError") throw err;
+								// WebKit can throw InvalidStateError from its file read. Retry the same
+								// offset once with an ordinary buffer before failing the guest request.
+								const retry = new Uint8Array(sub.length);
+								n = readAll(f, retry, at);
+								sub.set(retry.subarray(0, n));
+								this.log(`[host] ${this.name}: recovered a read at ${x * this.extent + at} using an ordinary buffer`);
+							}
 						}
-					}
-					if (n < sub.length) sub.fill(0, n);
-				};
-				const r = this.#serial(x, () => {
-					const f = this.#file(x, false);
-					return f instanceof Promise ? f.then(run) : run(f);
-				});
-				if (r instanceof Promise) (waits ??= []).push(r);
-			}
-			o += v.length;
-		}
-		if (!waits) return;
-		this.stats.waits++;
-		return Promise.all(waits).then(noop);
-	}
-
-	write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
-		this.#check();
-		try {
-			this.#touch();
-		} catch (e) {
-			this.#fail(e);
-			throw e;
-		}
-		this.stats.writes++;
-		let waits: Promise<void>[] | null = null;
-		let o = off;
-		for (const v of views) {
-			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
-				// A request that waits takes a copy: the guest's pages need not stay as they are.
-				const data = this.#ready(x, true) ? v.subarray(s, e) : v.slice(s, e);
-				const run = (f: OpfsSyncFile | null) => this.#put(f!, x, data, at);
-				let r: MaybePromise<void>;
-				try {
-					r = this.#serial(x, () => {
-						const f = this.#file(x, true);
-						return f instanceof Promise ? f.then(run) : run(f);
-					});
-				} catch (err) {
-					this.#fail(err);
-					throw err;
+						if (n < sub.length) sub.fill(0, n);
+					};
+					submit(this.#serial(x, () => this.#useExtent(x, false, read)));
 				}
-				if (r instanceof Promise) (waits ??= []).push(r.catch((err: unknown) => { this.#fail(err); throw err; }));
+				o += v.length;
 			}
-			o += v.length;
-		}
-		if (!waits) return;
-		this.stats.waits++;
-		return Promise.all(waits);
+		});
 	}
 
-	discard(off: number, len: number): MaybePromise<unknown> {
+	write(off: number, views: Uint8Array[]): MaybePromise<void> {
+		this.#check();
+		return this.#runIO((submit) => {
+			const prepared = this.#prepareWrite();
+			submit(prepared);
+			this.stats.writes++;
+			let o = off;
+			for (const v of views) {
+				for (const [x, at, s, e] of this.#pieces(o, v.length)) {
+					// Copy before a wait so a retry writes the original request's bytes.
+					const data = prepared instanceof Promise || !this.#ready(x, true) ? v.slice(s, e) : v.subarray(s, e);
+					const write = (bytes: Uint8Array) => (f: OpfsSyncFile | null) => this.#put(f!, x, bytes, at);
+					const run = () => this.#useExtent(x, true, write(data), () => write(data.slice()));
+					submit(this.#serial(x, () => prepared instanceof Promise ? prepared.then(run) : run()));
+				}
+				o += v.length;
+			}
+		}, true);
+	}
+
+	discard(off: number, len: number): MaybePromise<void> {
 		return this.writeZeroes(off, len);
 	}
 
 	/** The range reads as zeros: a wholly covered extent is deleted, the rest written as zeros within the files. */
-	writeZeroes(off: number, len: number): MaybePromise<unknown> {
+	writeZeroes(off: number, len: number): MaybePromise<void> {
 		this.#check();
-		try {
-			this.#touch();
-		} catch (e) {
-			this.#fail(e);
-			throw e;
-		}
-		let waits: Promise<void>[] | null = null;
-		for (const [x, at, s, e] of this.#pieces(off, len)) {
-			const span = Math.min(this.extent, this.size - x * this.extent);
-			const whole = at === 0 && e - s >= span;
-			let r: MaybePromise<void>;
-			try {
-				r = this.#serial(x, () => {
+		return this.#runIO((submit) => {
+			const prepared = this.#prepareWrite();
+			submit(prepared);
+			for (const [x, at, s, e] of this.#pieces(off, len)) {
+				const span = Math.min(this.extent, this.size - x * this.extent);
+				const whole = at === 0 && e - s >= span;
+				const zero = (f: OpfsSyncFile | null) => { if (f) this.#zeroIn(f, x, at, e - s); };
+				const run = () => {
 					if (!this.#present.has(x)) return;
-					if (whole) return this.#drop(x);
-					const f = this.#file(x, false);
-					const run = (h: OpfsSyncFile | null) => { if (h) this.#zeroIn(h, x, at, e - s); };
-					return f instanceof Promise ? f.then(run) : run(f);
-				});
-			} catch (err) {
-				this.#fail(err);
-				throw err;
+					return whole ? this.#drop(x) : this.#useExtent(x, false, zero);
+				};
+				submit(this.#serial(x, () => prepared instanceof Promise ? prepared.then(run) : run()));
 			}
-			if (r instanceof Promise) (waits ??= []).push(r.catch((err: unknown) => { this.#fail(err); throw err; }));
-		}
-		if (!waits) return;
-		this.stats.waits++;
-		return Promise.all(waits);
+		}, true);
 	}
 
-	/** flush() every extent written since the last flush, once the requests before this one have finished. */
-	flush(): MaybePromise<unknown> {
+	/** Flush every extent written since the last flush once earlier requests have finished. */
+	flush(): MaybePromise<void> {
 		this.#check();
 		const seq = this.flushes.begin();
 		this.stats.flushes++;
 		const run = () => {
-			try {
-				this.#flushDirty();
-			} catch (e) {
-				this.#fail(e);
-				throw e;
-			}
+			const flushed = this.#runIO((submit) => {
+				if (this.#storageLost) throw this.#storageLost;
+				for (const x of [...this.#dirty]) {
+					submit(this.#serial(x, () => this.#useExtent(x, false, (f) => this.#flushExtent(x, f))));
+				}
+			}, true);
+			if (flushed) return flushed.then(() => this.flushes.done(seq));
 			this.flushes.done(seq);
 		};
 		if (!this.#tails.size) return run();
@@ -688,7 +806,8 @@ export class OpfsDisk implements BlockDevice {
 	/** At the consistent point (nothing in flight): flush every written extent now; the next write starts a new generation. */
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
 		const state = this.snapshotState();
-		if (this.#tails.size) throw new Error(`${this.name}: a request is in flight`);
+		if (this.#storageLost) throw this.#storageLost;
+		if (this.#reopening || this.#tails.size) throw new Error(`${this.name}: a request is in flight`);
 		try {
 			this.#flushDirty();
 		} catch (e) {
@@ -829,7 +948,7 @@ export class OpfsDisk implements BlockDevice {
 	close(): void {
 		this.detached = true;
 		try {
-			this.#flushDirty();
+			if (!this.#storageLost && !this.#reopening) this.#flushDirty();
 		} catch (e) {
 			this.#fail(e);
 		}
