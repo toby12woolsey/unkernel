@@ -853,13 +853,20 @@ test("HttpBase read-ahead: a failed read-ahead leaves its chunks to lazy reads, 
 
 test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its own bytes", async () => {
 	const gate = deferred();
-	const s = await rangeServer(8 * 1024 * KiB, { hold: (a, e) => (e - a > CS ? gate.promise : undefined) });
+	const ahead = deferred<[number, number]>();
+	const s = await rangeServer(8 * 1024 * KiB, { hold: (a, e) => {
+		if (e - a <= CS) return;
+		ahead.resolve([a, e]);
+		return gate.promise;
+	} });
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const b = await HttpBase.open(s.url, { prefetch: false });
 		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
 		await b.read(5 * CS, 4096);   // chunk 5: lazy, after chunk 4: read-ahead of chunks 6-9, held after chunk 6
-		assert.deepEqual(s.ranges.at(-1), [6 * CS, 10 * CS]);
-		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
+		const timeout = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 2000); });
+		assert.deepEqual(await Promise.race([ahead.promise, timeout]), [6 * CS, 10 * CS]);
+		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), timeout]);
 		assert.deepEqual(r6, s.img.subarray(6 * CS, 6 * CS + 4096));
 		const r7 = b.read(7 * CS, 4096);
 		assert.ok(r7 instanceof Promise);
@@ -867,6 +874,7 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		assert.deepEqual(await r7, s.img.subarray(7 * CS, 7 * CS + 4096));
 		await settled(b);
 	} finally {
+		clearTimeout(timer);
 		gate.resolve();
 		await s.close();
 	}

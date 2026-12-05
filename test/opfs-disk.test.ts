@@ -42,6 +42,7 @@ class FakeDir implements OpfsDiskDir {
 	opens = 0;
 	quota = Infinity;
 	failFlush = false;
+	failRemove = false;
 	beforeRead?: (buf: Uint8Array, at: number) => void;
 
 	async list(): Promise<string[]> {
@@ -106,6 +107,7 @@ class FakeDir implements OpfsDiskDir {
 	}
 
 	async remove(name: string): Promise<void> {
+		if (this.failRemove) throw named("InvalidStateError", "Directory handle is invalid");
 		const f = this.files.get(name);
 		if (f?.open) throw new DiskInUseError(`${name}: open`);
 		this.files.delete(name);
@@ -341,6 +343,75 @@ test("a closed extent that disappeared is never recreated by a retry", async () 
 	await assert.rejects(async () => d.write(B, [fill(2)]), /extent 0 disappeared/);
 	assert.throws(() => d.write(0, [fill(3)]), /extent 0 disappeared/);
 	assert.deepEqual(dir.extents(), []);
+	d.close();
+});
+
+test("a live extent can be written after recovering the same disk's closed metadata lock", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	const state = d.snapshotState();
+	const extent = dir.handles.get("e0");
+	dir.invalidate("meta");
+	await d.write(B, [fill(2)]);
+	assert.equal(dir.handles.get("e0"), extent);
+	assert.ok(dir.files.get("meta")!.open, "the metadata lock has been retaken");
+	assert.deepEqual(d.snapshotState(), state);
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, Uint8Array.from([...fill(1), ...fill(2)]));
+	d.close();
+});
+
+test("revoking only the metadata lock stops stale writes and flushes if another opener took it", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	dir.invalidate("meta");
+	const other = await OpfsDisk.open(dir, { name: "kwdisk:test", ...quiet });
+	await other.write(E, [fill(2)]);
+	await assert.rejects(async () => d.write(B, [fill(3)]), /could not reopen the data disk/);
+	assert.throws(() => d.flush(), /could not reopen the data disk/);
+	assert.deepEqual(dir.files.get("e0")!.data, fill(1));
+	assert.equal(dir.files.get("e0")!.durable.length, 0);
+	d.close();
+	other.close();
+});
+
+test("a write waiting for an extent rechecks the metadata lock before writing", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	dir.holdOpens = true;
+	const write = d.write(E, [fill(2)]);
+	assert.equal(dir.pending.length, 1);
+	dir.invalidate("meta");
+	dir.holdOpens = false;
+	const other = await OpfsDisk.open(dir, { name: "kwdisk:test", ...quiet });
+	await other.write(2 * E, [fill(3)]);
+	dir.releaseAll();
+	await assert.rejects(async () => write, /could not reopen the data disk/);
+	assert.equal(dir.files.get("e1")!.data.length, 0);
+	assert.ok(!dir.files.get("e1")!.open);
+	d.close();
+	other.close();
+});
+
+test("a failed whole-extent discard leaves previous writes pending for the next flush", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	dir.failRemove = true;
+	await assert.rejects(async () => d.discard(0, E), /Directory handle is invalid/);
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(1));
+	d.close();
+});
+
+test("an evicted extent that disappeared stays missing on the next write", async () => {
+	const { dir, d } = await fresh(64 * MiB, { maxOpen: 1 });
+	await d.write(0, [fill(1)]);
+	await d.write(E, [fill(2)]);
+	assert.ok(!dir.files.get("e0")!.open, "the first extent was evicted");
+	await dir.remove("e0");
+	await assert.rejects(async () => d.write(B, [fill(3)]), /extent 0 disappeared/);
+	assert.throws(() => d.write(E, [fill(4)]), /extent 0 disappeared/);
+	assert.deepEqual(dir.extents(), [1]);
 	d.close();
 });
 
