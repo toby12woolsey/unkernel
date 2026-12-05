@@ -38,6 +38,7 @@ import { KW } from "./kw.ts";
 import { showcaseFromUrl, waitPort } from "./launcher.ts";
 import { browserNet, browserNetSpec } from "./net.ts";
 import { openCommand } from "./open.ts";
+import { notePageReload } from "./page-load.ts";
 import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
@@ -575,10 +576,11 @@ export function start(): void {
 		}
 		await detachDataDisk(data?.disk); // the running guest's later writes are not saved
 	}
-	function reloadPage() {
+	function reloadPage(reason: string) {
 		allowLeave();
 		const u = new URL(location.href);
 		u.searchParams.delete("reset");
+		notePageReload(reason);
 		location.replace(u);
 	}
 	/** Where import and reset act: the store this load keeps the data disk in. */
@@ -592,7 +594,7 @@ export function start(): void {
 			? await runDataJob<{ size: number; blocks: number }>({ op: "import", bytes }, { log: dataLog })
 			: await importDataDisk(bytes, { log: dataLog });
 		ui.hostLog(`[host] data disk: imported ${r.blocks} blocks into ${storeName(dataBackend())}; reloading`);
-		reloadPage();
+		reloadPage("Data disk imported");
 		return r;
 	};
 	/** Forget the saved data disk (the next boot starts from the template), then reload. */
@@ -601,7 +603,7 @@ export function start(): void {
 		if (dataBackend() === "opfs") await resetOpfsDataDisk();
 		else await resetDataDisk();
 		ui.hostLog(`[host] data disk: reset (${storeName(dataBackend())}); reloading`);
-		reloadPage();
+		reloadPage("Data disk reset");
 	};
 
 	// --- terminal -------------------------------------------------------------
@@ -1406,7 +1408,11 @@ export function start(): void {
 		ui.hostLog(`[host] booting ${what} instead: ${reason}`);
 		KW.term?.notice(`[host] booting ${what} instead: ${reason}`);
 		if (resume) { if (resumeRequest === "auto") ui.resumeAuto(); else ui.resume(); } // sets kw-resume and reloads
-		else { allowLeave(); location.reload(); }
+		else {
+			allowLeave();
+			notePageReload(inline ? "Starting without a worker" : "Starting on one CPU");
+			location.reload();
+		}
 		return true;
 	}
 	const cpusText = (n: number) => plural(n, "CPU");
@@ -2204,7 +2210,7 @@ export function start(): void {
 				ui.setState("halted", "Restarting");
 				KW.term!.notice("[host] restart requested — rebooting");
 				await data?.disk?.saving?.catch(() => {}); // the last flush's transaction
-				ui.reboot();
+				ui.reboot("guest");
 				return;
 			}
 			ui.setState("halted", label);

@@ -14,6 +14,7 @@ import { App } from "./components/App.tsx";
 import { readConfig } from "./config.ts";
 import { initDrop } from "./drop.ts";
 import { KW } from "./kw.ts";
+import { pageLoadDiagnostic } from "./page-load.ts";
 import { previewEscape } from "./preview.ts";
 import { checkSupport } from "./sdk.ts";
 import { initTheme } from "./themes/index.ts";
@@ -42,6 +43,7 @@ if (/Macintosh/.test(navigator.userAgent) && !navigator.maxTouchPoints) {
 const cfg = (KW.config = readConfig());
 const ui = createUi(cfg);
 KW.ui = ui;
+const pageLoad = pageLoadDiagnostic();
 // The desktop theme first (themes/index.ts: a saved one other than the page's own is a chunk to fetch), so the first render is its.
 await initTheme();
 // Rendered at once (it replaces index.html's splash), so boot.ts finds the terminal's element.
@@ -58,6 +60,7 @@ async function preflight(): Promise<boolean> {
 	};
 	const B = browser();
 	ui.check("browser", "Browser", "info", B.name + (B.v ? ` ${B.v}` : "") + (cfg.mobileUA ? " (mobile)" : ""));
+	if (pageLoad) ui.check("page-load", "Page load", "info", pageLoad.value, pageLoad.note);
 	ui.check("secure", "Secure context", isSecureContext ? "pass" : "info", isSecureContext ? "yes" : `no (${location.protocol}//${location.hostname})`,
 		isSecureContext ? "" : "not required: plain http on a LAN address is fine; only the clipboard and device-memory APIs are hidden");
 	ui.check("coi", "Cross-origin isolated", "info", crossOriginIsolated ? "yes" : "no",

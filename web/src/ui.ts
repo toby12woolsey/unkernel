@@ -10,6 +10,7 @@ import { flushSync } from "react-dom";
 import { RESUME_AUTO, RESUME_BY_HAND, RESUME_FRESH, allowLeave, resumeAskedFor, resumeRequestKind, type ResumeRequest } from "./autosuspend.ts";
 import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, glDefault, saveSettings, type Config } from "./config.ts";
 import { KW, type KWError } from "./kw.ts";
+import { notePageReload } from "./page-load.ts";
 import { store } from "./prefs.ts";
 import { initStore, isRunning, isUp, phase, type Ask, type PadLayout, type CheckResult, type Options, type Phase, type State, type SuspendStep, type UiState } from "./store.ts";
 import { openSection, showSystem } from "./sysapps.ts";
@@ -57,6 +58,7 @@ function peekResumeRequest(): ResumeRequest {
 function reloadToResume(auto: boolean): void {
 	setResumeRequest(auto);
 	allowLeave();
+	notePageReload(auto ? "Resuming after background suspend" : "Resuming a saved session");
 	location.reload();
 }
 
@@ -703,7 +705,7 @@ export function createUi(cfg: Config) {
 	let rebooting = false;
 	/** A data disk reset or import is running (dataAction); it ends in a reload. */
 	let dataBusy = false;
-	function reboot() {
+	function reboot(source: "page" | "guest" = "page") {
 		if (rebooting) return;
 		// A reset or import in progress reloads the page itself; a reload now would cut it off.
 		if (dataBusy) { ui.toast("The data disk is being replaced; the page reloads when it is done"); return; }
@@ -725,6 +727,7 @@ export function createUi(cfg: Config) {
 			// plain load does (boot.ts: a saved session is kept, or with a data disk asked about), and no question on leaving.
 			try { sessionStorage.setItem(RESUME_KEY, RESUME_FRESH); } catch {}
 			allowLeave();
+			notePageReload(source === "guest" ? "Guest requested a reboot" : "Reboot requested in unkernel");
 			if (u.href === location.href) location.reload();
 			else location.assign(u);
 		};
