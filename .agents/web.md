@@ -2582,10 +2582,10 @@ there first) with one `vm.exec()` each (or a function that loads them at
 launch with a dynamic import, which keeps their text out of the page's
 main chunk), a generated `run.sh` and, when it has packages,
 `install.sh`; the downloads; then `install.sh` on pipes (`vm.spawn()`, no
-terminal) in a login shell: on Alpine `/etc/kw-apk-enable` when the app
-sets `community`, then `apk add`; on Debian `apt-get install`, again
-after `apt-get update` when the baked lists name a version the mirror
-dropped. `run.sh` runs `./install.sh` first too (a no-op once installed,
+terminal) in a login shell. On Alpine it runs `/etc/kw-apk-enable` when
+the app sets `community`, then `apk add`. On Debian and Ubuntu it runs
+`apt-get install` and retries after `apt-get update` if the first install
+fails. `run.sh` runs `./install.sh` first too (a no-op once installed,
 so the app's terminal shows only the app; it installs again when the
 user removed something), then the `commands`, each printed before it
 runs, under `set -e`. The files, the scripts and the terminal are the
@@ -2597,10 +2597,10 @@ they run as root (the base shell, which has no sudo) both are plain. An
 app directory outside the user's reach (nginx's `/srv/nginx`) is made and
 handed to the user with sudo, and a file the user cannot write
 (PostgreSQL's `createcluster.d` file under `/etc`) is written with sudo.
-An app runs only on the distros its `packages` name; its scripts handle
-what else differs (Ubuntu's, with no `packages`, runs on both). Files
-with absolute paths land outside the app's directory, and files from an
-earlier launch are never removed. The distros' nginx default site also
+An app with a `packages` entry runs only on the distros it names.
+The Ubuntu chroot app declares no packages. Files with absolute paths
+land outside the app's directory, and files from an earlier launch are
+never removed. The distros' nginx default site also
 listens on `[::]:80`, which fails in the guest (no IPv6), so the nginx
 app replaces it.
 

@@ -78,6 +78,18 @@ try {
 	await page.waitFor(`document.getElementById('preview-frame')?.contentDocument?.body?.textContent.includes(${JSON.stringify(response)})`, "approved preview");
 	console.log("PASS browser preview refuses the request, then renders the guest page after approval");
 
+	await page.click("#dock-launcher");
+	await page.waitFor(`!!document.querySelector('#launcher [data-folder="linux"]')`, "Linux apps folder");
+	await page.click('#launcher [data-folder="linux"]');
+	await page.waitFor(`!!document.querySelector('#launcher [data-app="htop"]')`, "Ubuntu htop tile");
+	const htop = await evalCall(() => {
+		const tile = document.querySelector('#launcher [data-app="htop"]');
+		return { disabled: tile.getAttribute("aria-disabled"), title: tile.title };
+	});
+	assert.equal(htop.disabled, "false");
+	assert.match(htop.title, /^Installs: htop$/m);
+	console.log("PASS Ubuntu launcher offers htop through APT");
+
 	await page.close();
 	page = await openPage("ubuntu-opfs");
 	const opfsUrl = `${origin}/?distro=ubuntu&worker=1&cpus=2&mem=512&datastore=opfs&autosuspend=0&display=0`;
