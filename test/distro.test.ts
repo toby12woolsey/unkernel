@@ -119,6 +119,31 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 				await sh(fresh, "test ! -e ~/ubuntu-session");
 				await poweroff(fresh);
 			});
+
+			test("an offline Ubuntu APT install survives a synced restart", async (t) => {
+				const data = await dataDisk("ubuntu-apt");
+				const opts = { distro: img!.file, worker: true, disks: [{ kind: "file" as const, path: data }] };
+				const vm = await boot(t, opts);
+
+				// Install a dependency-free package built in the guest, which has no network device.
+				await sh(vm, [
+					"set -e",
+					"mkdir -p /tmp/kw-apt-test/DEBIAN /tmp/kw-apt-test/usr/share/kw-apt-test",
+					"printf '%s\\n' 'Package: kw-apt-test' 'Version: 1' 'Architecture: all' \\",
+					"  'Maintainer: Unkernel Tests <test@example.invalid>' 'Description: APT persistence fixture' \\",
+					"  > /tmp/kw-apt-test/DEBIAN/control",
+					"printf '%s\\n' 'installed by apt' > /tmp/kw-apt-test/usr/share/kw-apt-test/marker",
+					"dpkg-deb --root-owner-group --build /tmp/kw-apt-test /tmp/kw-apt-test.deb",
+					"sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/kw-apt-test.deb",
+				].join("\n"));
+				assert.equal(await vm.sync({ timeout: 10000 }), true, "the guest confirms the disk flush");
+				assert.equal((await vm.stop({ reason: "test restart without a guest shutdown" })).kind, "stopped");
+
+				const restarted = await boot(t, opts);
+				assert.equal(await sh(restarted, "dpkg-query -W -f '${Status} ${Version}' kw-apt-test"), "install ok installed 1");
+				assert.equal(await sh(restarted, "cat /usr/share/kw-apt-test/marker"), "installed by apt");
+				await poweroff(restarted);
+			});
 		}
 
 		test("the kw layer's shims: fx, claude, opencode, node, npm, npx, bun, bunx, uv and uvx last on PATH; without a network the first call exits 127 and installs nothing (Debian's docker shim too)", async (t) => {
