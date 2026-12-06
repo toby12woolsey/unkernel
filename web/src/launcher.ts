@@ -36,10 +36,10 @@
 //    - install.sh, run on pipes (vm.spawn(), no terminal) in a login shell,
 //      its output the installer's log and progress (installer.ts
 //      packageParser(); KW_STATUS=1 adds apt's status lines): unless the
-//      packages are all installed (then it prints nothing), Alpine:
-//      community enabled if the app asks, then `apk add`; Debian:
-//      `apt-get install`, once more after `apt-get update` when the image's
-//      baked package lists name a version the mirror no longer has. The
+//      packages are all installed (then it prints nothing), it runs
+//      `apk add` on Alpine and enables community first when requested.
+//      On Debian and Ubuntu it runs `apt-get install`, refreshing the
+//      package lists and retrying if the first install fails. The
 //      package manager runs with sudo ($SUDO, SUDO_SH; as root on the base
 //      shell without it), each step printed as `sudo cmd`;
 //    run.sh runs ./install.sh first too (a no-op once installed, so the
@@ -66,8 +66,8 @@
 // An app runs once at a time: launching one whose window is open (a window
 // named after it, even after run.sh ended) shows that window instead, and
 // one being installed shows its installer.
-// An app names its packages per distro (`packages: { alpine, debian }`), since
-// the names differ; its scripts handle what else differs (paths, wget on
+// An app names its packages per distro since the names can differ.
+// Its scripts handle other differences (paths, wget on
 // Alpine and curl on Debian, apk's or dpkg's database). Alpine's come from
 // main; an app with `community` enables community first (lazy in the image,
 // .agents/kernel/guest.md), once per guest.
@@ -92,7 +92,7 @@ import { termWindow } from "./termtabs.ts";
 import { startTransfer } from "./transfers.ts";
 import { wm } from "./wm.ts";
 
-const DISTROS: Distro[] = ["alpine", "debian"];
+const DISTROS: Distro[] = ["alpine", "debian", "ubuntu"];
 const isDistro = (s: string): s is Distro => (DISTROS as string[]).includes(s);
 
 /** What had the keyboard focus when the launcher opened (null: nothing, the page's body). */
@@ -136,7 +136,7 @@ export function appPackages(d: TerminalApp): string[] {
 	return isDistro(g) ? d.packages?.[g] ?? [] : [];
 }
 
-const DISTRO_NAMES: Record<Distro, string> = { alpine: "Alpine", debian: "Debian" };
+const DISTRO_NAMES: Record<Distro, string> = { alpine: "Alpine", debian: "Debian", ubuntu: "Ubuntu" };
 
 /** Why the app cannot run on this page, or null. */
 export function unavailable(d: AppDef): string | null {
@@ -252,10 +252,9 @@ export function installScript(d: TerminalApp): string | null {
 	if (KW.config.guest === "alpine") {
 		install = (d.community ? step("$SUDO /etc/kw-apk-enable   # community") : "") + step(`$SUDO apk add ${pkgs.join(" ")}`, `$SUDO apk add ${pk}`);
 	} else {
-		// stdin from /dev/null: dpkg would eat what was typed ahead. The image's
-		// package lists are baked in and age: when a version is gone from the
-		// mirror, the install fails, and runs again after apt-get update. An
-		// install stopped halfway (a reload, a closed window, the machine
+		// stdin from /dev/null keeps dpkg from eating what was typed ahead.
+		// Retry after apt-get update if the package lists are missing or outdated.
+		// An install stopped halfway (a reload, a closed window, the machine
 		// stopped) leaves dpkg interrupted, and apt refuses everything until
 		// `dpkg --configure -a`: this runs that first when dpkg's journal is not
 		// empty (|| true: it fails while another app's apt holds the lock), and,
