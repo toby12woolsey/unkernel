@@ -29,7 +29,7 @@ jobs:
       - run: qemu-aarch64 --version
       - run: zig build test -j2 -Dkwemu-a64-fuzz=20000 -Dkwemu-atomics=${{ matrix.atomics }} --summary all
   railway:
-    name: Railway image and kernel object checks
+    name: Railway image and smoke test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -37,16 +37,6 @@ jobs:
         with:
           persist-credentials: false
           ref: cadb36cb8788caa15bc5c3339ce802b3bcbe1ac0
-      - name: Add checks for the changed Wasm kernel objects
-        run: |
-          cat >> .erofs-verification/kbuild.sh <<'EOF'
-          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o
-          make "${make_opts[@]}" kw_defconfig kw_smp.config
-          grep -qx 'CONFIG_SMP=y' /tmp/linux-out/.config
-          grep -qx 'CONFIG_CPUSETS=y' /tmp/linux-out/.config
-          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o kernel/cgroup/cpuset.o
-          echo 'PASS changed Wasm kernel objects compile with and without SMP'
-          EOF
       - name: Run the Railway Docker build and its regression checks
         run: docker build --progress=plain --target runtime --tag unkernel-verify .
       - name: Read build verification results
@@ -58,3 +48,31 @@ jobs:
           trap 'docker logs unkernel-verify; docker stop unkernel-verify' EXIT
           curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-connrefused -o /tmp/unkernel-index.html http://127.0.0.1:18080/
           grep -qi unkernel /tmp/unkernel-index.html
+  kernel-objects:
+    name: UP and SMP Wasm kernel object builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: cadb36cb8788caa15bc5c3339ce802b3bcbe1ac0
+      - name: Add changed-object compilation checks
+        run: |
+          cat >> .erofs-verification/kbuild.sh <<'EOF'
+          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o
+          sed -n '1,12p' /tmp/linux-out/arch/wasm/kernel/.park.o.cmd | cut -c1-240
+          smp_opts=("${make_opts[@]}")
+          smp_opts[2]=O=/tmp/linux-out-smp
+          make "${smp_opts[@]}" kw_defconfig kw_smp.config
+          grep -qx 'CONFIG_SMP=y' /tmp/linux-out-smp/.config
+          grep -qx 'CONFIG_CPUSETS=y' /tmp/linux-out-smp/.config
+          targets=(arch/wasm/kernel/park.o arch/wasm/mm/fault.o kernel/cgroup/cpuset.o)
+          make "${smp_opts[@]}" -j2 "${targets[@]}"
+          sed -n '1,12p' /tmp/linux-out-smp/arch/wasm/kernel/.park.o.cmd | cut -c1-240
+          make "${smp_opts[@]}" -j2 "${targets[@]}"
+          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o
+          echo 'PASS changed Wasm kernel objects compile and rebuild with and without SMP'
+          EOF
+      - name: Compile the changed objects
+        run: docker build --progress=plain --target erofs-kbuild .
