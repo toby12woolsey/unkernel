@@ -277,6 +277,10 @@ test("discard: a wholly covered extent is deleted, a partial one zeroed inside t
 	assert.deepEqual(await rd(d, 3 * E, B), fill(0));
 	await d.write(E + B, [fill(4)]); // a deleted extent comes back on a write
 	assert.deepEqual(await rd(d, E, 2 * B), Uint8Array.from([...fill(0), ...fill(4)]));
+	// A deleted extent leaves nothing to flush: the next flush (a guest's sync after fstrim) succeeds.
+	await d.flush();
+	assert.deepEqual(dir.files.get("e1")!.durable, Uint8Array.from([...fill(0), ...fill(4)]));
+	d.close();
 });
 
 test("a closed extent reopens for a write and keeps earlier writes and request order", async () => {
@@ -376,6 +380,41 @@ test("revoking only the metadata lock stops stale writes and flushes if another 
 	assert.equal(dir.files.get("e0")!.durable.length, 0);
 	d.close();
 	other.close();
+});
+
+test("a flush on its own stops if another opener took the revoked metadata lock", async () => {
+	for (const dirty of [true, false]) {
+		const { dir, d } = await fresh();
+		await d.write(0, [fill(1)]);
+		if (!dirty) await d.flush();
+		const durable = dir.files.get("e0")!.durable.length;
+		dir.invalidate("meta");
+		const other = await OpfsDisk.open(dir, { name: "kwdisk:test", ...quiet });
+		await other.write(E, [fill(2)]);
+		await assert.rejects(async () => d.flush(), /could not reopen the data disk/, `dirty=${dirty}`);
+		assert.equal(dir.files.get("e0")!.durable.length, durable, "nothing more became durable");
+		d.close();
+		other.close();
+	}
+});
+
+test("requests that arrive while the metadata lock is being recovered share one reopen", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	await d.write(E, [fill(2)]);
+	dir.invalidate("meta");
+	const opens = dir.opens;
+	const a = d.write(B, [fill(3)]);
+	const b = d.write(E + B, [fill(4)]);
+	const out = new Uint8Array(B);
+	const r = d.read(0, [out]);
+	await Promise.all([a, b, r]);
+	assert.equal(dir.opens - opens, 1, "the metadata file was opened once");
+	assert.deepEqual(out, fill(1));
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, Uint8Array.from([...fill(1), ...fill(3)]));
+	assert.deepEqual(dir.files.get("e1")!.durable, Uint8Array.from([...fill(2), ...fill(4)]));
+	d.close();
 });
 
 test("a write waiting for an extent rechecks the metadata lock before writing", async () => {
