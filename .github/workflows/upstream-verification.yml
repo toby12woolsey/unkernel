@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 48d6d131638859726d60d5654ae1fc404f162c64
+          ref: 2e69c3e2ec875443ecca658936c52a036db302d2
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 26.14.0
@@ -27,6 +27,19 @@ jobs:
           version: 0.16.0
       - run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends qemu-user
       - run: qemu-aarch64 --version
+      - name: Measure the QEMU counter frequency independently
+        run: |
+          cat > /tmp/frequency.c <<'EOF'
+          #include <stdio.h>
+          int main(void) {
+              unsigned long frequency;
+              __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+              printf("%lu\n", frequency);
+              return frequency == 0;
+          }
+          EOF
+          zig cc -target aarch64-linux-musl -static -O2 /tmp/frequency.c -o /tmp/frequency
+          qemu-aarch64 /tmp/frequency
       - run: zig build test -j2 -Dkwemu-atomics=${{ matrix.atomics }} --summary all
   railway:
     name: Railway image and smoke test
@@ -36,7 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 465a8257d95e1328f911e1641718637c6b1f5f10
+          ref: e7a51aa30fd811c12ca58325c057f9816bae59e4
       - name: Run the Railway Docker build and its regression checks
         run: docker build --progress=plain --target runtime --tag unkernel-verify .
       - name: Read build verification results
@@ -46,7 +59,7 @@ jobs:
         run: |
           docker run --detach --rm --name unkernel-verify --publish 127.0.0.1:18080:8080 --env PORT=8080 unkernel-verify
           trap 'docker logs unkernel-verify; docker stop unkernel-verify' EXIT
-          curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-connrefused -o /tmp/unkernel-index.html http://127.0.0.1:18080/
+          curl --fail --silent --show-error --retry 25 --retry-delay 1 --retry-all-errors --connect-timeout 1 --max-time 3 -o /tmp/unkernel-index.html http://127.0.0.1:18080/
           grep -qi unkernel /tmp/unkernel-index.html
   kernel-objects:
     name: UP and SMP Wasm kernel object builds
@@ -56,11 +69,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 465a8257d95e1328f911e1641718637c6b1f5f10
+          ref: e7a51aa30fd811c12ca58325c057f9816bae59e4
       - name: Add changed-object compilation checks
         run: |
           cat >> .erofs-verification/kbuild.sh <<'EOF'
-          wasm_targets=(arch/wasm/kernel/park.o arch/wasm/mm/fault.o)
+          wasm_targets=(arch/wasm/kernel/park.o arch/wasm/mm/fault.o kernel/signal.o)
           for target in "${wasm_targets[@]}"; do
             make "${make_opts[@]}" -j1 "$target"
           done
