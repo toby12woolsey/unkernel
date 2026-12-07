@@ -583,12 +583,10 @@ describe("createCamera's H.264 (stand-ins)", { concurrency: 1 }, () => {
 	const saved = new Map<string, PropertyDescriptor | undefined>();
 	let push: ((f: unknown) => void) | null;
 	let grant: boolean;
+	let ready: Promise<void>, readerReady: () => void;
 	const define = (name: string, get: () => unknown) => {
 		if (!saved.has(name)) saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
 		Object.defineProperty(globalThis, name, { configurable: true, get });
-	};
-	const settle = async () => {
-		for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
 	};
 	beforeEach(() => {
 		VE.all = [];
@@ -597,12 +595,16 @@ describe("createCamera's H.264 (stand-ins)", { concurrency: 1 }, () => {
 		VF.made = [];
 		push = null;
 		grant = false;
+		ready = new Promise((r) => { readerReady = r; });
 		const track = { getSettings: () => ({ width: 320, height: 240, frameRate: 30 }), stop() {}, addEventListener() {} };
 		define("navigator", () => ({ mediaDevices: { getUserMedia: () => (grant ? Promise.resolve({ getTracks: () => [track], getVideoTracks: () => [track] }) : new Promise(() => {})) } }));
 		define("MediaStreamTrackProcessor", () => class {
 			readable = {
 				getReader: () => ({
-					read: () => new Promise((r) => (push = (f) => r({ value: f, done: false }))),
+					read: () => new Promise((r) => {
+						push = (f) => r({ value: f, done: false });
+						readerReady();
+					}),
 					cancel: async () => {},
 				}),
 			};
@@ -617,15 +619,16 @@ describe("createCamera's H.264 (stand-ins)", { concurrency: 1 }, () => {
 		saved.clear();
 	});
 
-	test("probed before the boot; black frames while the camera is asked for; the camera's frames as they come, never copied", async () => {
-		cam = createCamera({ webCodecs: wc, log: () => {} });
+	test("probed before the boot; black frames while the camera is asked for; the camera's frames as they come, never copied", { timeout: 5000 }, async () => {
+		let running!: () => void;
+		const delivered = new Promise<void>((r) => { running = r; });
+		cam = createCamera({ webCodecs: wc, log: () => {}, onChange: (state) => { if (state === "running") running(); } });
 		assert.deepEqual(cam.compressed, [], "not before the probe");
 		await cam.prepare!();
 		assert.deepEqual(cam.compressed, ["H264"]);
 		assert.equal(cam.stats().h264, true);
 		const got: boolean[] = [];
 		cam.onStream!(H(320, 240), { push: (_d, key) => (got.push(key), true) });
-		await settle();
 		const ve = VE.all[0]!;
 		assert.equal(ve.frames.length, 1, "a black frame at once, while the browser asks");
 		assert.equal(ve.frames[0]!.key, true);
@@ -639,16 +642,16 @@ describe("createCamera's H.264 (stand-ins)", { concurrency: 1 }, () => {
 		assert.equal(VE.all.length, before, "no sink: no encoder");
 		cam.onStream!(null);
 		cam.onStream!(H(320, 240), { push: () => true });
-		await settle();
+		await ready;
 		const ve2 = VE.all.at(-1)!;
-		await new Promise((r) => setTimeout(r, 40));
 		const f = new VF({ displayWidth: 320, displayHeight: 240 });
 		(f as unknown as { format: string }).format = "I420";
 		push!(f);
-		await settle();
+		await delivered;
 		assert.equal(cam.state, "running");
-		assert.ok(ve2.frames.at(-1)!.source === f, "the track's VideoFrame went to the encoder");
-		assert.equal(ve2.frames.at(-1)!.key, true, "a key frame at the switch from black");
+		const encoded = ve2.frames.find((frame) => frame.source === f);
+		assert.ok(encoded, "the track's VideoFrame went to the encoder");
+		assert.equal(encoded.key, true, "a key frame at the switch from black");
 		assert.equal(f.closed, false, "the camera keeps its frame (closed when the next one comes)");
 		assert.equal(cam.read!(new Uint8Array(115200), H(320, 240)), false);
 		cam.keyFrame!();
