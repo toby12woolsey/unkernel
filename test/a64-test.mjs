@@ -6,8 +6,9 @@
 // the exit status must be identical. A third run ("lockstep") runs kw_run's
 // decoded-op tier and the reference interpreter side by side in the native
 // harness and stops at the first event, register or memory difference. Without qemu-aarch64 on PATH (or
-// $QEMU_AARCH64) the comparison is skipped with a note, and the kwemu runs
-// must still exit with the status the guest expects.
+// $QEMU_AARCH64) the comparison with qemu is skipped with a note: the kwemu
+// runs must still exit with the status the guest expects and print what
+// the first of them to do so (native) printed.
 // The JIT modes run zig-out/bin/kwemu-harness-jit.wasm with the JS host of
 // test/kwemu-jit-host.mjs: eager (every block compiled on its first entry),
 // at the default threshold, and lowered to memory32 as the kernel is (with
@@ -141,10 +142,10 @@ function stats(r) {
 }
 
 /** First differing line of two outputs, for the failure message. */
-function firstDiff(a, b) {
+function firstDiff(a, b, refName = "qemu") {
   const x = a.split("\n"), y = b.split("\n");
   for (let i = 0; i < Math.max(x.length, y.length); i++)
-    if (x[i] !== y[i]) return `line ${i + 1}: qemu ${JSON.stringify(x[i])}, kwemu ${JSON.stringify(y[i])}`;
+    if (x[i] !== y[i]) return `line ${i + 1}: ${refName} ${JSON.stringify(x[i])}, kwemu ${JSON.stringify(y[i])}`;
   return "";
 }
 
@@ -161,7 +162,7 @@ const modes = [
 if (jit32Module) modes.splice(4, 0, ["wasm32+jit", (elf, args) => runWasm(elf, args, jit32Module, createJitHost({ eager: true, mem32: true }))]);
 const width = Math.max(...modes.map(([m]) => m.length));
 
-if (!haveQemu) console.log(`skipped a64 qemu comparison: ${qemu} not found (only the exit statuses are checked)`);
+if (!haveQemu) console.log(`skipped a64 qemu comparison: ${qemu} not found (the runners are compared with the first one, ${modes[0][0]})`);
 for (const c of cases) {
   const elf = join(guestDir, `${c.guest}.elf`);
   const ref = haveQemu ? runQemu(elf, c.args) : null;
@@ -171,6 +172,7 @@ for (const c of cases) {
     continue;
   }
   let instret = null; // the wasm64 interpreter's: the JIT modes must retire exactly as many
+  let first = null; // without qemu, the first runner to exit as expected is the reference for the others
   for (const [mode, run] of modes) {
     const r = await run(elf, c.args);
     const n = /instret=(\d+)/.exec(r.err)?.[1];
@@ -178,11 +180,14 @@ for (const c of cases) {
     let why = "";
     if (r.status !== c.status) why = `status ${r.status}, want ${c.status}`;
     else if (ref && r.out !== ref.out) why = `stdout differs from qemu-aarch64 (${firstDiff(ref.out, r.out)})`;
+    else if (!ref && first && r.out !== first.out) why = `stdout differs from ${first.mode} (${firstDiff(first.out, r.out, first.mode)})`;
+    else if ((mode === "wasm64" || mode.includes("jit")) && n === undefined) why = "no instret= in the harness's stats on stderr";
     else if (mode.includes("jit") && n !== instret) why = `instret ${n}, the wasm64 interpreter retired ${instret}`;
+    if (!why && !first) first = { mode, out: r.out };
     if (why) {
       failed++;
       console.log(`FAIL a64 ${mode} ${c.guest}: ${why}\n--- stdout ---\n${r.out}--- stderr ---\n${r.err}`);
-    } else console.log(`ok   a64 ${mode.padEnd(width)} ${c.guest.padEnd(12)} ${ref ? "= qemu" : ""} (${stats(r)})`);
+    } else console.log(`ok   a64 ${mode.padEnd(width)} ${c.guest.padEnd(12)} ${ref ? "= qemu" : first.mode === mode ? "" : `= ${first.mode}`} (${stats(r)})`);
   }
 }
 if (jit32Note) {
