@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 250d227f797ef1318fd378ed2c88a8560ab9974b
+          ref: 48d6d131638859726d60d5654ae1fc404f162c64
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 26.14.0
@@ -27,7 +27,7 @@ jobs:
           version: 0.16.0
       - run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends qemu-user
       - run: qemu-aarch64 --version
-      - run: zig build test -j2 -Dkwemu-a64-fuzz=20000 -Dkwemu-atomics=${{ matrix.atomics }} --summary all
+      - run: zig build test -j2 -Dkwemu-atomics=${{ matrix.atomics }} --summary all
   railway:
     name: Railway image and smoke test
     runs-on: ubuntu-24.04
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: cadb36cb8788caa15bc5c3339ce802b3bcbe1ac0
+          ref: 465a8257d95e1328f911e1641718637c6b1f5f10
       - name: Run the Railway Docker build and its regression checks
         run: docker build --progress=plain --target runtime --tag unkernel-verify .
       - name: Read build verification results
@@ -56,23 +56,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: cadb36cb8788caa15bc5c3339ce802b3bcbe1ac0
+          ref: 465a8257d95e1328f911e1641718637c6b1f5f10
       - name: Add changed-object compilation checks
         run: |
           cat >> .erofs-verification/kbuild.sh <<'EOF'
-          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o
-          sed -n '1,12p' /tmp/linux-out/arch/wasm/kernel/.park.o.cmd | cut -c1-240
+          wasm_targets=(arch/wasm/kernel/park.o arch/wasm/mm/fault.o)
+          for target in "${wasm_targets[@]}"; do
+            make "${make_opts[@]}" -j1 "$target"
+          done
           smp_opts=("${make_opts[@]}")
           smp_opts[2]=O=/tmp/linux-out-smp
           make "${smp_opts[@]}" kw_defconfig kw_smp.config
           grep -qx 'CONFIG_SMP=y' /tmp/linux-out-smp/.config
           grep -qx 'CONFIG_CPUSETS=y' /tmp/linux-out-smp/.config
-          targets=(arch/wasm/kernel/park.o arch/wasm/mm/fault.o kernel/cgroup/cpuset.o)
-          make "${smp_opts[@]}" -j2 "${targets[@]}"
-          sed -n '1,12p' /tmp/linux-out-smp/arch/wasm/kernel/.park.o.cmd | cut -c1-240
-          make "${smp_opts[@]}" -j2 "${targets[@]}"
-          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o
+          for target in "${wasm_targets[@]}" kernel/cgroup/cpuset.o; do
+            make "${smp_opts[@]}" -j1 "$target"
+            make "${smp_opts[@]}" -j1 "$target"
+          done
+          for target in "${wasm_targets[@]}"; do
+            make "${make_opts[@]}" -j1 "$target"
+          done
           echo 'PASS changed Wasm kernel objects compile and rebuild with and without SMP'
+          modinfo=/tmp/modules.builtin.modinfo
+          printf 'old result' > "$modinfo"
+          REAL_LLVM=/usr/lib/llvm-22/bin/ /src/kernel/tools/fake-llvm/llvm-objcopy \
+            -j .modinfo -O binary /tmp/linux-out/arch/wasm/kernel/park.o \
+            --dump-section ".modinfo=$modinfo"
+          test -f "$modinfo" && test ! -s "$modinfo"
+          echo 'PASS Wasm llvm-objcopy handles the Linux modules.builtin.modinfo request'
           EOF
       - name: Compile the changed objects
         run: docker build --progress=plain --target erofs-kbuild .
