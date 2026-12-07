@@ -1,0 +1,60 @@
+name: Verify upstream integration
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  emulator:
+    name: AArch64 emulator and QEMU comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        atomics: ['false', 'true']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 250d227f797ef1318fd378ed2c88a8560ab9974b
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 26.14.0
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends qemu-user
+      - run: qemu-aarch64 --version
+      - run: zig build test -j2 -Dkwemu-a64-fuzz=20000 -Dkwemu-atomics=${{ matrix.atomics }} --summary all
+  railway:
+    name: Railway image and kernel object checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: cadb36cb8788caa15bc5c3339ce802b3bcbe1ac0
+      - name: Add checks for the changed Wasm kernel objects
+        run: |
+          cat >> .erofs-verification/kbuild.sh <<'EOF'
+          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o
+          make "${make_opts[@]}" kw_defconfig kw_smp.config
+          grep -qx 'CONFIG_SMP=y' /tmp/linux-out/.config
+          grep -qx 'CONFIG_CPUSETS=y' /tmp/linux-out/.config
+          make "${make_opts[@]}" -j2 arch/wasm/kernel/park.o arch/wasm/mm/fault.o kernel/cgroup/cpuset.o
+          echo 'PASS changed Wasm kernel objects compile with and without SMP'
+          EOF
+      - name: Run the Railway Docker build and its regression checks
+        run: docker build --progress=plain --target runtime --tag unkernel-verify .
+      - name: Read build verification results
+        run: |
+          docker run --rm unkernel-verify cat /tmp/erofs-results.txt /tmp/recheck-results.txt /tmp/kbuild-results.txt
+      - name: Smoke test the image HTTP server
+        run: |
+          docker run --detach --rm --name unkernel-verify --publish 127.0.0.1:18080:8080 --env PORT=8080 unkernel-verify
+          trap 'docker logs unkernel-verify; docker stop unkernel-verify' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-connrefused -o /tmp/unkernel-index.html http://127.0.0.1:18080/
+          grep -qi unkernel /tmp/unkernel-index.html
