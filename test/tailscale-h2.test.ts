@@ -228,8 +228,13 @@ function connect(handler: (req: http2.Http2ServerRequest, res: http2.Http2Server
 	const [clientSide, serverSide] = duplexPair();
 	server.emit("connection", serverSide);
 	const h2: H2Connection = new H2Connection({
-		write: (data) => { clientSide.write(data); },
-		close: () => { clientSide.end(); },
+		// A real transport delivers in a later turn. A synchronous duplexPair write
+		// can re-enter Node's HTTP/2 parser while it is processing flow control.
+		write: (data) => {
+			const bytes = data.slice();
+			setImmediate(() => clientSide.write(bytes));
+		},
+		close: () => { setImmediate(() => clientSide.end()); },
 	});
 	const closed = new Promise<Error | undefined>((resolve) => {
 		h2.onclose = resolve;

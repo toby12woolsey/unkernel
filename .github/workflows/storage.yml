@@ -39,5 +39,10 @@ jobs:
             && pnpm test:9p && pnpm test:distro-fetch && pnpm test:gl-gpu && pnpm test:vk \
             && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd \
             && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host
+      - name: Additional SDK unit tests
+        run: |
+          node --test test/kpatch.test.ts test/camera.test.ts test/camera-h264.test.ts \
+            test/tailscale-crypto.test.ts test/tailscale-control.test.ts test/tailscale-wireguard.test.ts \
+            test/tailscale-noise.test.ts test/tailscale-h2.test.ts test/tailscale-derp.test.ts test/tailscale-client.test.ts
       - name: Web unit tests
         run: node --test web/test/open.test.ts web/test/desktop.test.ts web/test/autosuspend.test.ts web/test/ubuntu-apt.test.ts
