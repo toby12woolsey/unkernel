@@ -8,7 +8,7 @@
 // with a guest end of the vsock protocol written here (GuestVsock).
 //
 //   node --test test/9p.test.ts
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { P9FrameAssembler, serve9p } from "../js/core/9p.ts";
 import { FsError, type Fs, type FsAttr, type FsFile } from "../js/core/fs.ts";
@@ -221,14 +221,17 @@ class FakeVsock implements Vsock {
 
 	/** A guest connection to the listener: the client's end. */
 	open() {
-		const c2s = new TransformStream<Uint8Array, Uint8Array>();
-		const s2c = new TransformStream<Uint8Array | string, Uint8Array>();
+		let incoming!: TransformStreamDefaultController<Uint8Array>;
+		let outgoing!: TransformStreamDefaultController<Uint8Array>;
+		const c2s = new TransformStream<Uint8Array, Uint8Array>({ start(c) { incoming = c; } });
+		const s2c = new TransformStream<Uint8Array | string, Uint8Array>({ start(c) { outgoing = c; } });
 		let resolveClosed!: (how: "closed" | "reset") => void;
 		const rec = { resets: 0, closes: 0 };
 		this.conns.push(rec);
 		const end = (how: "closed" | "reset") => {
-			void c2s.writable.abort().catch(() => {});
-			void s2c.writable.abort().catch(() => {});
+			// Each side holds a writer: writable.abort() would reject without ending either reader.
+			incoming.error(new Error(how));
+			outgoing.error(new Error(how));
 			resolveClosed(how);
 		};
 		const conn: VsockConnection = {
@@ -245,10 +248,11 @@ class FakeVsock implements Vsock {
 	}
 }
 
-function setup() {
+function setup(t: TestContext) {
 	const vsock = new FakeVsock();
 	const logs: string[] = [];
 	const srv = serve9p(vsock, (m) => logs.push(m));
+	t.after(() => srv.close());
 	const client = () => new Client(vsock.open());
 	/** Serve `fs` and return a client mounted on it (root fid 0) with its export. */
 	const mount = async (fs: Fs, opts?: { readOnly?: boolean; timeout?: number }) => {
@@ -287,8 +291,8 @@ test("frame assembler: whole frames however the stream is cut, a view when withi
 	assert.throws(() => bad.next(), /at most 64/);
 });
 
-test("version, attach by name, walk, getattr, open and read; msize capped; unknown names and other names on a bound connection fail with ENOENT; a second connection to a bound export gets EBUSY", async () => {
-	const { srv, client } = setup();
+test("version, attach by name, walk, getattr, open and read; msize capped; unknown names and other names on a bound connection fail with ENOENT; a second connection to a bound export gets EBUSY", async (t) => {
+	const { srv, client } = setup(t);
 	const exp = srv.add(new MemoryFs({ "hello.txt": "hello\n", dir: { "a.txt": "a" } }));
 	const other = srv.add(new MemoryFs());
 	const c = client();
@@ -325,8 +329,8 @@ test("version, attach by name, walk, getattr, open and read; msize capped; unkno
 	await assert.rejects(c3.attach(exp.name), errno(16));
 });
 
-test("qid.version changes with the data; qid.path is stable across renames and matches readdir's; a fid follows a rename; a backend without inode numbers gets path hashes", async () => {
-	const { mount } = setup();
+test("qid.version changes with the data; qid.path is stable across renames and matches readdir's; a fid follows a rename; a backend without inode numbers gets path hashes", async (t) => {
+	const { mount } = setup(t);
 	const fs = new MemoryFs({ d: { sub: { "f.txt": "1" } }, "x.txt": "x" });
 	const { c } = await mount(fs);
 	const f1 = await c.walk(0, ["d", "sub", "f.txt"]);
@@ -356,8 +360,8 @@ test("qid.version changes with the data; qid.path is stable across renames and m
 	assert.notEqual((await p.walk(0, ["a"])).qids[0]!.path, b.path);
 });
 
-test("an open file keeps working after it is renamed or removed (MemoryFs); a fid walked over in place closes its file", async () => {
-	const { mount } = setup();
+test("an open file keeps working after it is renamed or removed (MemoryFs); a fid walked over in place closes its file", async (t) => {
+	const { mount } = setup(t);
 	const fs = new MemoryFs({ "f.txt": "abc" });
 	const { c } = await mount(fs);
 	const fid = await c.open("f.txt", O_RDWR);
@@ -380,8 +384,8 @@ test("an open file keeps working after it is renamed or removed (MemoryFs); a fi
 	await assert.rejects(k.read(o, 0, 1), errno(9), "the replaced fid is not open");
 });
 
-test("a computed file is evaluated once per open: its reads and getattr see that one result, the next open evaluates again; version 0; not writable", async () => {
-	const { mount } = setup();
+test("a computed file is evaluated once per open: its reads and getattr see that one result, the next open evaluates again; version 0; not writable", async (t) => {
+	const { mount } = setup(t);
 	let n = 8;
 	// Each result is longer than the one before ("9\n" nine times, then "10\n" ten times, ...).
 	const fs = new MemoryFs({ count: () => `${++n}\n`.repeat(n) });
@@ -407,7 +411,7 @@ test("a computed file is evaluated once per open: its reads and getattr see that
 });
 
 test("Tlink: a hard link through an Fs with link (nodeFs); EPERM without it and for a directory, EROFS on a read-only mount; a link and a rename never overlap", async (t) => {
-	const { mount } = setup();
+	const { mount } = setup(t);
 	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-link-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	writeFileSync(joinPath(dir, "a.txt"), "same");
@@ -447,7 +451,7 @@ test("Tlink: a hard link through an Fs with link (nodeFs); EPERM without it and 
 });
 
 test("Tlink: ESTALE when a directory on either path is a symlink now (the host swapped it after the walk)", async (t) => {
-	const { mount } = setup();
+	const { mount } = setup(t);
 	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-link-")), outside = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-outside-"));
 	t.after(() => {
 		rmSync(dir, { recursive: true, force: true });
@@ -516,7 +520,7 @@ test("nodeFs modes: a Windows host's files and directories get x where they have
 });
 
 test("a fid kept past its directory's removal answers ESTALE for every path operation (its name could be a symlink out of the tree now)", async (t) => {
-	const { mount } = setup();
+	const { mount } = setup(t);
 	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-stale-")), outside = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-beyond-"));
 	t.after(() => {
 		rmSync(dir, { recursive: true, force: true });
@@ -550,7 +554,7 @@ test("a fid kept past its directory's removal answers ESTALE for every path oper
 });
 
 test("a remove or rename waits for the path requests in flight, and they for it: none resolves a name while it is swapped", async (t) => {
-	const { mount } = setup();
+	const { mount } = setup(t);
 	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-gate-")), outside = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-beyond-"));
 	t.after(() => {
 		rmSync(dir, { recursive: true, force: true });
@@ -634,7 +638,7 @@ test("a remove or rename waits for the path requests in flight, and they for it:
 });
 
 test("a directory the backend knows by several names: a fid that reached it under another spelling is stale once it is removed or renamed", async (t) => {
-	const { mount } = setup();
+	const { mount } = setup(t);
 	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-fold-")), outside = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-beyond-"));
 	t.after(() => {
 		rmSync(dir, { recursive: true, force: true });
@@ -703,7 +707,7 @@ test("a directory the backend knows by several names: a fid that reached it unde
 });
 
 test("fids moved out of a directory stay good when it is then removed or renamed", async (t) => {
-	const { mount } = setup();
+	const { mount } = setup(t);
 	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-moved-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	for (const d of ["a", "a/sub", "b", "c", "c/sub"]) mkdirSync(joinPath(dir, d));
@@ -725,8 +729,8 @@ test("fids moved out of a directory stay good when it is then removed or renamed
 	}
 });
 
-test("the path gate with a hung backend: waiting requests answer ETIMEDOUT and never run late; open files go on", async () => {
-	const { mount } = setup();
+test("the path gate with a hung backend: waiting requests answer ETIMEDOUT and never run late; open files go on", async (t) => {
+	const { mount } = setup(t);
 	const fs = new MemoryFs({ f: "data", g: "x", d: {} });
 	let hang: (() => void) | undefined;
 	const hung: Fs = {
@@ -750,8 +754,8 @@ test("the path gate with a hung backend: waiting requests answer ETIMEDOUT and n
 	await assert.rejects(c.walk(0, ["g"]), errno(2));
 });
 
-test("create, mkdir, symlink, readlink, readdir in pieces, unlinkat, rmdir, rename over, truncate on open; changes reported; Tlcreate without O_EXCL opens what exists", async () => {
-	const { mount } = setup();
+test("create, mkdir, symlink, readlink, readdir in pieces, unlinkat, rmdir, rename over, truncate on open; changes reported; Tlcreate without O_EXCL opens what exists", async (ctx) => {
+	const { mount } = setup(ctx);
 	const fs = new MemoryFs();
 	const changes: MemoryFsChange[] = [];
 	fs.onChange((c) => changes.push(c));
@@ -797,8 +801,8 @@ test("create, mkdir, symlink, readlink, readdir in pieces, unlinkat, rmdir, rena
 	await assert.rejects(c.lcreate((await c.walk(0, [])).fid, "dir", O_RDWR), errno(21), "a directory is not opened");
 });
 
-test("names that are not UTF-8 are refused (EILSEQ), never decoded lossily", async () => {
-	const { mount } = setup();
+test("names that are not UTF-8 are refused (EILSEQ), never decoded lossily", async (t) => {
+	const { mount } = setup(t);
 	const fs = new MemoryFs({ "�": "the replacement character's own file" });
 	const { c } = await mount(fs);
 	const bad = Uint8Array.of(0x61, 0xff, 0x62);
@@ -808,8 +812,8 @@ test("names that are not UTF-8 are refused (EILSEQ), never decoded lossily", asy
 	assert.equal((await c.walk(0, ["�"])).qids.length, 1);
 });
 
-test("errors: handlers' errno codes (FsError, Node codes), anything else EIO and logged; missing methods EROFS/EOPNOTSUPP; xattr EOPNOTSUPP without a log line", async () => {
-	const { mount, logs } = setup();
+test("errors: handlers' errno codes (FsError, Node codes), anything else EIO and logged; missing methods EROFS/EOPNOTSUPP; xattr EOPNOTSUPP without a log line", async (t) => {
+	const { mount, logs } = setup(t);
 	const fs = filesOnly((p) => {
 		if (p === "/acc") throw Object.assign(new Error("denied"), { code: "EACCES" });
 		if (p === "/p9") throw new FsError("ENOSPC");
@@ -831,8 +835,8 @@ test("errors: handlers' errno codes (FsError, Node codes), anything else EIO and
 	assert.equal(exp.stats.errors, 8);
 });
 
-test("readOnly: changes answer EROFS before the backend sees them; Tremove still drops the fid", async () => {
-	const { mount } = setup();
+test("readOnly: changes answer EROFS before the backend sees them; Tremove still drops the fid", async (t) => {
+	const { mount } = setup(t);
 	const fs = new MemoryFs({ "f.txt": "x", d: {} });
 	const changes: MemoryFsChange[] = [];
 	fs.onChange((ch) => changes.push(ch));
@@ -851,8 +855,8 @@ test("readOnly: changes answer EROFS before the backend sees them; Tremove still
 	assert.deepEqual(changes, []);
 });
 
-test("writes through one fid run in order, even with handlers that finish out of order", async () => {
-	const { mount } = setup();
+test("writes through one fid run in order, even with handlers that finish out of order", async (t) => {
+	const { mount } = setup(t);
 	const order: string[] = [];
 	const store = new Uint8Array(16);
 	const { c } = await mount(filesOnly(() => ({
@@ -870,8 +874,8 @@ test("writes through one fid run in order, even with handlers that finish out of
 	assert.equal(dec.decode(store.subarray(0, 4)), "llll");
 });
 
-test("Tflush answers at once and frees the slot; at most 16 run per connection", async () => {
-	const { mount } = setup();
+test("Tflush answers at once and frees the slot; at most 16 run per connection", async (t) => {
+	const { mount } = setup(t);
 	let started = 0;
 	const { c } = await mount(filesOnly((p) => ({
 		read: () => {
@@ -899,8 +903,8 @@ test("Tflush answers at once and frees the slot; at most 16 run per connection",
 	assert.deepEqual(c.stray, [], "no reply for a flushed tag");
 });
 
-test("a hung handler is answered ETIMEDOUT after the timeout and logged; a late open is closed; the fid's next write goes on", async () => {
-	const { mount, logs } = setup();
+test("a hung handler is answered ETIMEDOUT after the timeout and logged; a late open is closed; the fid's next write goes on", async (t) => {
+	const { mount, logs } = setup(t);
 	let closedLate = 0, writes = 0;
 	let release!: () => void;
 	const fs = filesOnly((p) => {
@@ -928,8 +932,8 @@ test("a hung handler is answered ETIMEDOUT after the timeout and logged; a late 
 	assert.deepEqual(c.stray, [], "a late answer is dropped");
 });
 
-test("a throwing or slow handler leaves other requests alone; replies may come out of order", async () => {
-	const { mount } = setup();
+test("a throwing or slow handler leaves other requests alone; replies may come out of order", async (t) => {
+	const { mount } = setup(t);
 	const { c } = await mount(filesOnly((p) => ({
 		read: async () => {
 			if (p === "/slow") await tick(30);
@@ -947,8 +951,18 @@ test("a throwing or slow handler leaves other requests alone; replies may come o
 	assert.deepEqual(done, ["boom", "/fast", "/slow"]);
 });
 
-test("remove() and close(): connections reset; a backend's close() runs once its last export is gone", async () => {
-	const { vsock, srv, client } = setup();
+test("a reset of the fake connection closes open fids while both streams are locked", async (t) => {
+	const { mount } = setup(t);
+	let closed = 0;
+	const { c, exp } = await mount(filesOnly(() => ({ read: () => enc.encode("file"), close: () => { closed++; } })));
+	await c.open("file");
+	exp.remove();
+	await tick();
+	assert.equal(closed, 1, "the reset reaches the server's reader and closes its open file");
+});
+
+test("remove() and close(): connections reset; a backend's close() runs once its last export is gone", async (t) => {
+	const { vsock, srv, client } = setup(t);
 	let closed = 0;
 	const fs = Object.assign(new MemoryFs({ a: "1" }), { close: () => { closed++; } });
 	const e1 = srv.add(fs), e2 = srv.add(fs);
