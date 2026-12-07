@@ -97,14 +97,15 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 		});
 
 		if (name === "ubuntu") {
-			if (format === "erofs" && process.env.UNKERNEL_TEST_UBUNTU_PREFETCH === "1") {
-				test("the Ubuntu image advertises the boot prefetch range", () => {
-					const header = readDistroHeader(readFileSync(img!.file).subarray(0, 136));
-					assert.ok(header);
-					assert.equal(header.distro, "ubuntu");
-					assert.ok(header.prefetch > 0);
-				});
-			}
+			// Reported as skipped, not left out, where it does not run.
+			const prefetch = format !== "erofs" ? `the prefetch range is checked on the erofs image, not ${format}`
+				: process.env.UNKERNEL_TEST_UBUNTU_PREFETCH !== "1" && "set UNKERNEL_TEST_UBUNTU_PREFETCH=1 for an image built with its boot prefetch range (the Dockerfile does)";
+			test("the Ubuntu image advertises the boot prefetch range", { skip: prefetch }, () => {
+				const header = readDistroHeader(readFileSync(img!.file).subarray(0, 136));
+				assert.ok(header);
+				assert.equal(header.distro, "ubuntu");
+				assert.ok(header.prefetch > 0);
+			});
 			test("boots Ubuntu LTS with APT and starts fresh without a data disk", async (t) => {
 				const vm = await boot(t, { distro: img!.file });
 				assert.equal(await sh(vm, ". /etc/os-release; echo $ID:$VERSION_ID"), "ubuntu:26.04");
