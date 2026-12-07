@@ -161,7 +161,7 @@ try {
 		await load(a, home);
 		r = await a.run(`${MOUNT}; cat /etc/kw-overlay-test; cat /etc/kw-overlay-test-debian 2>&1 | head -1`);
 		check("alpine again: its change, not Debian's", r.out.includes(marker) && !r.out.includes(`deb-${marker}`), r.out.replace(/\n/g, " | "));
-	}
+	} else console.log("== 2c. skipped: the page offers no Debian (distros.json), so no second distro's changes are checked");
 
 	console.log("== 3. a second tab runs without the data disk");
 	const b = await a.newTab("data-tab2");

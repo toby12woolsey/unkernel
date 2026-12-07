@@ -51,9 +51,14 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
 		child = spawn(process.execPath, [entry], { cwd: webDir, stdio, env: { ...allEnv, PORT: String(port), ...(host ? { NITRO_HOST: host } : {}) } });
 	}
 	const exited = new Promise((r) => child.once("exit", r));
-	for (let i = 0; i < 300; i++) {
+	for (let i = 0; ; i++) {
 		try { if ((await fetch(`http://127.0.0.1:${port}/`)).ok) break; } catch {}
 		if (child.exitCode !== null) throw new Error(`the ${dev ? "dev" : "built"} server exited with code ${child.exitCode}`);
+		if (i === 300) {
+			child.kill();
+			await Promise.race([exited, sleep(2000)]);
+			throw new Error(`the ${dev ? "dev" : "built"} server did not answer on port ${port} within 30 s`);
+		}
 		await sleep(100);
 	}
 	return {
