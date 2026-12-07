@@ -294,7 +294,7 @@ static void sysregs(void) {
     h = h * 31 + (MRS("fpsr") & 0x0800009f);
     MSR("fpsr", 0);
     SHOW("fpsr round trips", h);
-    /* the counter: never goes back; 1 GHz on both */
+    /* The counter is monotonic. Its frequency is platform-specific. */
     u64 last = MRS("cntvct_el0"), back = 0;
     for (int i = 0; i < 2000; i++) {
         u64 t = MRS("cntvct_el0");
@@ -302,7 +302,8 @@ static void sysregs(void) {
         last = t;
     }
     CHECK("cntvct_el0 monotonic", back == 0 && last != 0);
-    SHOW("cntfrq_el0", MRS("cntfrq_el0"));
+    u64 freq = MRS("cntfrq_el0");
+    CHECK("cntfrq_el0 nonzero and stable", freq != 0 && MRS("cntfrq_el0") == freq);
     /* ID registers Linux emulates: only what qemu and kwemu agree on */
     (void)MRS("midr_el1");
     SHOW("mpidr_el1", MRS("mpidr_el1"));
