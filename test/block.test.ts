@@ -460,19 +460,27 @@ test("requestSync: one caller can time out while a later request still waits", a
 	assert.equal(d.flushes.waiters.size, 0);
 });
 
-test("strict HTTP disks validate both boundaries and the opening validator", async (t) => {
-	for (const wrongRange of [true, false]) {
+test("strict HTTP disks validate both boundaries, the size and the opening validator", async (t) => {
+	// The answers to a read of bytes 4-7 of an 8-byte image opened with the validator "disk".
+	const answers: Array<[range: string, etag: boolean, error: RegExp]> = [
+		["bytes 0-3/8", true, /invalid Content-Range/],
+		["bytes 3-7/8", true, /invalid Content-Range/], // only the start is wrong
+		["bytes 4-6/8", true, /invalid Content-Range/], // only the end is wrong
+		["bytes 4-7/9", true, /the image changed since it was opened/],
+		["bytes 4-7/8", false, /no validator/],
+	];
+	for (const [range, etag, error] of answers) {
 		let calls = 0;
 		const fetch = t.mock.method(globalThis, "fetch", async () => {
 			const first = calls++ === 0;
-			const headers = new Headers({ "content-range": first || wrongRange ? "bytes 0-3/8" : "bytes 4-7/8" });
-			if (first || wrongRange) headers.set("etag", '"disk"');
+			const headers = new Headers({ "content-range": first ? "bytes 0-3/8" : range });
+			if (first || etag) headers.set("etag", '"disk"');
 			return new Response(new Uint8Array(4), { status: 206, headers });
 		});
 		try {
 			const disk = await HttpBase.open("https://example.invalid/disk", { strict: true, chunkSize: 4, readAhead: 0 });
-			await assert.rejects(async () => disk.read(4, 4), wrongRange ? /invalid Content-Range/ : /no validator/);
-			assert.equal(calls, 3, "opening request and a retry without the cached response");
+			await assert.rejects(async () => disk.read(4, 4), error, range);
+			assert.equal(calls, 3, `${range}: opening request and a retry without the cached response`);
 		} finally { fetch.mock.restore(); }
 	}
 });
