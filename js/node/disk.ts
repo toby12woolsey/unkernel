@@ -86,10 +86,10 @@ export class FileDisk implements BlockDevice {
 		return `${this.path}.kwsnap`;
 	}
 
-	#writeSidecar(): void {
+	#writeSidecar(gen = this.gen): void {
 		const fd = fs.openSync(this.sidecar, "w");
 		try {
-			fs.writeSync(fd, JSON.stringify({ uid: this.uid, gen: this.gen }) + "\n");
+			writeAt(fd, Buffer.from(JSON.stringify({ uid: this.uid, gen }) + "\n"), 0);
 			fs.fdatasyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
@@ -142,9 +142,10 @@ export class FileDisk implements BlockDevice {
 		this.#checkOpen();
 		if (this.#sealed) {
 			// A new generation, durable before the data it covers.
+			const gen = this.gen + 1;
+			if (this.uid !== undefined) this.#writeSidecar(gen);
+			this.gen = gen;
 			this.#sealed = false;
-			this.gen++;
-			if (this.uid !== undefined) this.#writeSidecar();
 		}
 		for (const v of views) {
 			writeAt(this.fd, v, off);

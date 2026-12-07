@@ -385,7 +385,12 @@ export class OpfsDisk implements BlockDevice {
 		const meta = this.#meta;
 		if (!meta) throw new Error(`${this.name}: closed`);
 		const next: OpfsHeader = { v: 1, ...h, seq: (this.header?.seq ?? 0) + 1, updated: Date.now() };
-		meta.write(encodeHeaderSlot(next), { at: (next.seq & 1) * SLOT });
+		const bytes = encodeHeaderSlot(next), at = (next.seq & 1) * SLOT;
+		for (let done = 0; done < bytes.length;) {
+			const n = meta.write(bytes.subarray(done), { at: at + done });
+			if (n <= 0) throw new Error(`${this.name}: header write made no progress`);
+			done += n;
+		}
 		meta.flush();
 		this.stats.headerWrites++;
 		this.header = next;
@@ -618,10 +623,13 @@ export class OpfsDisk implements BlockDevice {
 	}
 
 	#put(f: OpfsSyncFile, x: number, data: Uint8Array, at: number): void {
-		const n = f.write(data, { at });
-		if (n !== data.length) throw new Error(`${this.name}: short write to extent ${x} (${n} of ${data.length} bytes)`);
-		if (at + n > (this.#sizes.get(x) ?? 0)) this.#sizes.set(x, at + n);
-		this.#dirty.add(x);
+		for (let done = 0; done < data.length;) {
+			const n = f.write(data.subarray(done), { at: at + done });
+			if (n <= 0) throw new Error(`${this.name}: write to extent ${x} made no progress`);
+			done += n;
+			if (at + done > (this.#sizes.get(x) ?? 0)) this.#sizes.set(x, at + done);
+			this.#dirty.add(x);
+		}
 	}
 
 	/** Bytes [at, at + n) of extent x read as zeros: written as zeros up to the file's length (beyond it they are zeros already). */

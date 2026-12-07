@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Unkernel contributors
+name: Storage and SDK checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26.14.0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - name: Type check the SDK and web app
+        run: pnpm typecheck && pnpm typecheck:web
+      - name: Storage and snapshot regressions
+        run: pnpm test:block
+      - name: SDK regressions without a kernel build
+        run: |
+          pnpm test:jit && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws \
+            && pnpm test:9p && pnpm test:distro-fetch && pnpm test:gl-gpu && pnpm test:vk \
+            && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd \
+            && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host
+      - name: Web unit tests
+        run: node --test web/test/open.test.ts web/test/desktop.test.ts web/test/autosuspend.test.ts web/test/ubuntu-apt.test.ts

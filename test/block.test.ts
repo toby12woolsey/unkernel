@@ -590,7 +590,7 @@ test("FileDisk: close waits for a snapshot flush and refuses access as soon as i
 	assert.throws(() => fs.fstatSync(disk.fd), /EBADF/);
 });
 
-test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse", async () => {
+test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse", async (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-test-"));
 	try {
 		const size = 4 * 1024 * 1024 * 1024 + 8192; // above 2^32: `& ~511` would give 8192
@@ -599,7 +599,14 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 		const file = path.join(dir, "data.img");
 		assert.deepEqual(await createImageFromKwsparse(file, tpl), { size, blocks: 2 });
 		await assert.rejects(createImageFromKwsparse(file, tpl), /EEXIST/, "never replaces an existing image");
-		assert.ok(fs.statSync(file).blocks * 512 < 1048576, "written sparse");
+		// Not every host's truncate leaves holes (notably Node on Windows).
+		// Probe it independently, so a dense import still fails on a host that does.
+		const probe = path.join(dir, "sparse-probe");
+		const fd = fs.openSync(probe, "wx");
+		try { fs.ftruncateSync(fd, 2 * 1048576); } finally { fs.closeSync(fd); }
+		await t.test("the image uses sparse allocation where truncate supports it", {
+			skip: fs.statSync(probe).blocks * 512 >= 1048576 && "host truncate does not leave sparse holes",
+		}, () => assert.ok(fs.statSync(file).blocks * 512 < 1048576, "written sparse"));
 		const d = new FileDisk(file);
 		try {
 			assert.equal(d.size, size);
@@ -788,6 +795,50 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("FileDisk: a failed generation update keeps later writes blocked until its metadata is durable", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-generation-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "disk.img");
+	fs.writeFileSync(file, new Uint8Array(B));
+	const d = new FileDisk(file);
+	t.after(() => d.close());
+	const { state, done } = d.snapshotSeal();
+	await done;
+	const open = fs.openSync;
+	let fail = true;
+	t.mock.method(fs, "openSync", (name: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+		if (fail && name === d.sidecar) throw new Error("metadata unavailable");
+		return open(name, flags, mode);
+	});
+	assert.throws(() => d.write(0, [fill(1)]), /metadata unavailable/);
+	assert.throws(() => d.write(0, [fill(2)]), /metadata unavailable/);
+	assert.equal(d.gen, state.gen);
+	assert.deepEqual(fs.readFileSync(file), Buffer.from(fill(0)));
+	fail = false;
+	d.write(0, [fill(3)]);
+	const sidecar = JSON.parse(fs.readFileSync(d.sidecar, "utf8")) as { gen: number };
+	assert.equal(sidecar.gen, state.gen + 1);
+	assert.equal(d.gen, sidecar.gen);
+	assert.deepEqual(fs.readFileSync(file), Buffer.from(fill(3)));
+});
+
+test("FileDisk: short writes finish the snapshot sidecar before it is used", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-sidecar-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "disk.img");
+	fs.writeFileSync(file, new Uint8Array(B));
+	const d = new FileDisk(file);
+	t.after(() => d.close());
+	const write = fs.writeSync;
+	t.mock.method(fs, "writeSync", (fd: number, buf: Uint8Array | string, at?: number, len?: number, pos?: number) =>
+		typeof buf === "string" ? write(fd, buf.slice(0, 7)) : write(fd, buf, at!, Math.min(7, len!), pos!));
+	await d.snapshotSeal().done;
+	assert.deepEqual(JSON.parse(fs.readFileSync(d.sidecar, "utf8")), { uid: d.uid, gen: 0 });
+	d.write(0, [fill(4)]);
+	assert.deepEqual(JSON.parse(fs.readFileSync(d.sidecar, "utf8")), { uid: d.uid, gen: 1 });
+	assert.deepEqual(fs.readFileSync(file), Buffer.from(fill(4)));
 });
 
 // HttpBase read-ahead (HttpBaseOptions.readAhead), against a local server

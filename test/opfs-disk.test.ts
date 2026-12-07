@@ -44,6 +44,7 @@ class FakeDir implements OpfsDiskDir {
 	failFlush = false;
 	failRemove = false;
 	beforeRead?: (buf: Uint8Array, at: number) => void;
+	writeSize?: (name: string, length: number) => number;
 
 	async list(): Promise<string[]> {
 		return [...this.files.keys()];
@@ -60,7 +61,7 @@ class FakeDir implements OpfsDiskDir {
 			if (f.open) throw new DiskInUseError(`${name}: open elsewhere`);
 			f.open = true;
 			this.opens++;
-			const handle = this.#handle(f);
+			const handle = this.#handle(f, name);
 			this.handles.set(name, handle);
 			return handle;
 		};
@@ -71,7 +72,7 @@ class FakeDir implements OpfsDiskDir {
 		});
 	}
 
-	#handle(f: FakeFile): OpfsSyncFile {
+	#handle(f: FakeFile, name: string): OpfsSyncFile {
 		let closed = false;
 		const live = () => { if (closed) throw named("InvalidStateError", "AccessHandle is closed"); };
 		const used = () => { let n = 0; for (const x of this.files.values()) n += x.data.length; return n; };
@@ -85,6 +86,8 @@ class FakeDir implements OpfsDiskDir {
 			},
 			write: (buf, { at }) => {
 				live();
+				buf = buf.subarray(0, this.writeSize?.(name, buf.length) ?? buf.length);
+				if (!buf.length) return 0;
 				const end = at + buf.length;
 				if (end > f.data.length) {
 					if (used() + end - f.data.length > this.quota) throw named("QuotaExceededError", "quota");
@@ -647,6 +650,70 @@ test("a failed write or flush throws (EIO in the guest) and reports to onError; 
 	dir.failFlush = false;
 	await d.flush();
 	assert.equal(dir.files.get("e0")!.durable.length, 2 * B);
+});
+
+test("short metadata writes finish the new generation before changed data becomes durable", async (t) => {
+	const { dir, d } = await fresh();
+	t.after(() => d.close());
+	const saved = d.snapshotState();
+	dir.writeSize = (name, n) => name === "meta" ? Math.min(13, n) : n;
+	await d.write(0, [fill(7)]);
+	await d.flush();
+	const head = decodeHeader(dir.files.get("meta")!.durable)!;
+	assert.equal(head.gen, saved.gen + 1);
+	assert.equal(head.gen, d.gen);
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(7));
+	d.close();
+	dir.crash();
+	const reopened = await OpfsDisk.open(dir, { name: d.name, ...quiet });
+	t.after(() => reopened.close());
+	assert.equal(reopened.gen, saved.gen + 1);
+	assert.deepEqual(await rd(reopened, 0, B), fill(7));
+});
+
+test("a metadata write that makes no progress refuses data and can be retried", async (t) => {
+	const { dir, d } = await fresh();
+	t.after(() => d.close());
+	const gen = d.gen;
+	dir.writeSize = (name, n) => name === "meta" ? 0 : n;
+	await assert.rejects(Promise.resolve().then(() => d.write(0, [fill(1)])), /no progress/);
+	assert.equal(d.gen, gen);
+	assert.deepEqual(dir.extents(), []);
+	dir.writeSize = undefined;
+	await d.write(0, [fill(2)]);
+	await d.flush();
+	assert.equal(decodeHeader(dir.files.get("meta")!.durable)!.gen, gen + 1);
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(2));
+});
+
+test("short extent writes finish every byte before the request completes", async (t) => {
+	const { dir, d } = await fresh();
+	t.after(() => d.close());
+	dir.writeSize = (name, n) => name === "meta" ? n : Math.min(127, n);
+	await d.write(0, [fill(5)]);
+	assert.deepEqual(await rd(d, 0, B), fill(5));
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(5));
+});
+
+test("a partial extent write that stalls stays dirty and keeps its actual length", async (t) => {
+	const { dir, d } = await fresh();
+	t.after(() => d.close());
+	let budget = 128;
+	dir.writeSize = (name, n) => {
+		if (name === "meta") return n;
+		const take = Math.min(n, budget);
+		budget -= take;
+		return take;
+	};
+	await assert.rejects(Promise.resolve().then(() => d.write(0, [fill(6)])), /no progress/);
+	dir.writeSize = undefined;
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")!.durable, fill(6, 128));
+	dir.invalidate("e0");
+	const expected = fill(0);
+	expected.fill(6, 0, 128);
+	assert.deepEqual(await rd(d, 0, B), expected);
 });
 
 test("a request that waited leaves nothing behind once it settles: a seal right then works", async () => {
