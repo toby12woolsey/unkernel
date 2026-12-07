@@ -5,7 +5,7 @@
 // server frame by frame.
 //
 //   node --test test/ws.test.ts
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, connect as tcpConnect, type Server, type Socket } from "node:net";
@@ -100,16 +100,24 @@ class Peer {
 }
 
 /** A server whose connections go to `serve`, and a GuestConnect that dials it whatever the port. */
-async function setup(serve: (peer: Peer) => Promise<void> | void): Promise<{ connect: GuestConnect; ports: number[]; done: Promise<void>; server: Server }> {
+async function setup(t: TestContext, serve: (peer: Peer) => Promise<void> | void): Promise<{ connect: GuestConnect; ports: number[]; done: Promise<void>; server: Server }> {
 	let resolveDone!: () => void, rejectDone!: (e: unknown) => void;
 	const done = new Promise<void>((res, rej) => { resolveDone = res; rejectDone = rej; });
-	const server = createServer((s) => { Promise.resolve(serve(new Peer(s))).then(resolveDone, rejectDone); });
+	const sockets = new Set<Socket>();
+	const track = (s: Socket) => { sockets.add(s); s.once("close", () => sockets.delete(s)); };
+	const server = createServer((s) => { track(s); Promise.resolve(serve(new Peer(s))).then(resolveDone, rejectDone); });
+	// Also after a failed check: an open server or connection would keep the test file from ending.
+	t.after(() => {
+		for (const s of sockets) s.destroy();
+		server.close();
+	});
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
 	const at = (server.address() as { port: number }).port;
 	const ports: number[] = [];
 	const connect: GuestConnect = async (port) => {
 		ports.push(port);
 		const s = tcpConnect(at, "127.0.0.1");
+		track(s);
 		await new Promise<void>((r, j) => { s.once("connect", r); s.once("error", j); });
 		return Duplex.toWeb(s) as unknown as { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
 	};
@@ -121,9 +129,9 @@ async function read(ws: GuestWebSocket): Promise<string | Uint8Array | undefined
 	try { return (await r.read()).value; } finally { r.releaseLock(); }
 }
 
-test("handshake headers, text and binary both ways, fragments with a ping between", async () => {
+test("handshake headers, text and binary both ways, fragments with a ping between", async (t) => {
 	let req!: { line: string; headers: Map<string, string> };
-	const { connect, ports, done, server } = await setup(async (p) => {
+	const { connect, ports, done } = await setup(t, async (p) => {
 		req = await p.head();
 		p.accept(req.headers.get("sec-websocket-key")!, "Sec-WebSocket-Protocol: b\r\n");
 		const f1 = await p.frame();
@@ -165,11 +173,10 @@ test("handshake headers, text and binary both ways, fragments with a ping betwee
 	assert.equal(await read(ws), undefined); // the close ends the stream
 	assert.deepEqual(await ws.closed, { code: 1000, reason: "done", wasClean: true });
 	await done;
-	server.close();
 });
 
-test("close() from the client: close frame, the server's answer, a clean close", async () => {
-	const { connect, done, server } = await setup(async (p) => {
+test("close() from the client: close frame, the server's answer, a clean close", async (t) => {
+	const { connect, done } = await setup(t, async (p) => {
 		const r = await p.head();
 		p.accept(r.headers.get("sec-websocket-key")!);
 		p.send(1, "dropped after close"); // arrives while closing
@@ -187,22 +194,20 @@ test("close() from the client: close frame, the server's answer, a clean close",
 	assert.deepEqual(await ws.closed, { code: 4001, reason: "ok", wasClean: true });
 	assert.equal(await read(ws), undefined);
 	await done;
-	server.close();
 });
 
-test("close() with no answer: 1006 after the timeout", async () => {
-	const { connect, server } = await setup(async (p) => {
+test("close() with no answer: 1006 after the timeout", async (t) => {
+	const { connect } = await setup(t, async (p) => {
 		const r = await p.head();
 		p.accept(r.headers.get("sec-websocket-key")!);
 	});
 	const ws = await websocketOver(connect, "ws://localhost/", { closeTimeout: 100 });
 	ws.close();
 	assert.deepEqual(await ws.closed, { code: 1006, reason: "", wasClean: false });
-	server.close();
 });
 
-test("EOF without a close frame: 1006", async () => {
-	const { connect, server } = await setup(async (p) => {
+test("EOF without a close frame: 1006", async (t) => {
+	const { connect } = await setup(t, async (p) => {
 		const r = await p.head();
 		p.accept(r.headers.get("sec-websocket-key")!);
 		p.send(1, "last");
@@ -212,7 +217,6 @@ test("EOF without a close frame: 1006", async () => {
 	assert.equal(await read(ws), "last");
 	assert.equal(await read(ws), undefined);
 	assert.deepEqual(await ws.closed, { code: 1006, reason: "", wasClean: false });
-	server.close();
 });
 
 for (const [name, answer, status] of [
@@ -221,13 +225,12 @@ for (const [name, answer, status] of [
 	["a subprotocol not offered", (k: string) => `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash("sha1").update(k + GUID).digest("base64")}\r\nSec-WebSocket-Protocol: zz\r\n\r\n`, 101],
 	["an extension not offered", (k: string) => `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash("sha1").update(k + GUID).digest("base64")}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n`, 101],
 ] as const) {
-	test(`handshake refused: ${name}`, async () => {
-		const { connect, server } = await setup(async (p) => {
+	test(`handshake refused: ${name}`, async (t) => {
+		const { connect } = await setup(t, async (p) => {
 			const r = await p.head();
 			p.socket.write(answer(r.headers.get("sec-websocket-key")!));
 		});
 		await assert.rejects(websocketOver(connect, "ws://localhost/", { protocols: "a" }), (e: unknown) => e instanceof WebSocketHandshakeError && e.status === status);
-		server.close();
 	});
 }
 
@@ -247,9 +250,9 @@ for (const [name, play, code] of [
 	["a continuation with no message", (p: Peer) => p.send(0, "x"), 1002],
 	["an unknown opcode", (p: Peer) => p.send(3, "x"), 1002],
 ] as const) {
-	test(`protocol error: ${name} fails with close ${code}, reported as 1006`, async () => {
+	test(`protocol error: ${name} fails with close ${code}, reported as 1006`, async (t) => {
 		let sent = -1;
-		const { connect, done, server } = await setup(async (p) => {
+		const { connect, done } = await setup(t, async (p) => {
 			const r = await p.head();
 			p.accept(r.headers.get("sec-websocket-key")!);
 			play(p);
@@ -261,12 +264,11 @@ for (const [name, play, code] of [
 		assert.deepEqual(await ws.closed, { code: 1006, reason: "", wasClean: false });
 		await done;
 		assert.equal(sent, code);
-		server.close();
 	});
 }
 
-test("cancelling messages closes the connection", async () => {
-	const { connect, done, server } = await setup(async (p) => {
+test("cancelling messages closes the connection", async (t) => {
+	const { connect, done } = await setup(t, async (p) => {
 		const r = await p.head();
 		p.accept(r.headers.get("sec-websocket-key")!);
 		const f = await p.frame();
@@ -277,5 +279,4 @@ test("cancelling messages closes the connection", async () => {
 	await ws.messages.cancel();
 	assert.deepEqual(await ws.closed, { code: 1000, reason: "", wasClean: true });
 	await done;
-	server.close();
 });

@@ -20,7 +20,8 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 /** The first flight of Node's TLS client for `servername` (its real ClientHello, with the post-quantum key share). */
 async function captureClientHello(servername?: string): Promise<Uint8Array<ArrayBuffer>> {
 	const chunks: Buffer[] = [];
-	const srv = createServer((s) => s.on("data", (d) => chunks.push(d)));
+	const sockets: import("node:net").Socket[] = [];
+	const srv = createServer((s) => { sockets.push(s); s.on("data", (d) => chunks.push(d)); });
 	await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
 	const c = tls.connect({ port: (srv.address() as AddressInfo).port, host: "127.0.0.1", ...(servername ? { servername } : {}) });
 	c.on("error", () => {});
@@ -28,9 +29,13 @@ async function captureClientHello(servername?: string): Promise<Uint8Array<Array
 		const b = Buffer.concat(chunks);
 		return b.length >= 5 && b.length >= 5 + b.readUInt16BE(3);
 	};
-	await until(done);
-	c.destroy();
-	srv.close();
+	try {
+		await until(done);
+	} finally {
+		c.destroy();
+		for (const s of sockets) s.destroy();
+		srv.close();
+	}
 	const b = Buffer.concat(chunks);
 	return new Uint8Array(b.subarray(0, 5 + b.readUInt16BE(3)));
 }
@@ -396,19 +401,27 @@ test("UDP: decided without a name, sends held until then; deny is port unreachab
 	assert.match(g.closeErr!.message, /backend closed/);
 });
 
-test("through NetStack and the direct backend: SYN-ACK before the ClientHello, bytes reach the server intact; a denial is a reset", async () => {
+test("through NetStack and the direct backend: SYN-ACK before the ClientHello, bytes reach the server intact; a denial is a reset", async (t) => {
 	const h = await hello();
 	const got: Buffer[] = [];
 	const sockets: import("node:net").Socket[] = [];
+	const stacks: Array<{ close(): void }> = [];
 	const srv = createServer((s) => {
 		sockets.push(s);
 		s.on("data", (d) => { got.push(d); if (Buffer.concat(got).length >= h.length) s.write("ok"); });
 		s.on("error", () => {});
 	});
+	// Also after a failed check: an open server or connection would keep the test file from ending.
+	t.after(() => {
+		for (const s of stacks) try { s.close(); } catch {}
+		for (const s of sockets) s.destroy();
+		srv.close();
+	});
 	await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
 	const port = (srv.address() as AddressInfo).port;
 	const { asked, policy } = recorder(({ name }) => name === "example.org");
 	const { stack, out } = mkStack(policyBackend(directBackend(), policy, { sniff: { [port]: "tls" } }));
+	stacks.push(stack);
 	const gw = ip4("10.0.2.2");
 	stack.send(tcp(40100, gw, port, 1000, 0, 2, undefined, [2, 4, 0x05, 0xb4]));
 	await until(() => out.length === 1);
@@ -434,6 +447,7 @@ test("through NetStack and the direct backend: SYN-ACK before the ClientHello, b
 
 	// The same with a name the policy refuses.
 	const { stack: s2, out: o2 } = mkStack(policyBackend(directBackend(), () => false, { sniff: { [port]: "tls" } }));
+	stacks.push(s2);
 	s2.send(tcp(40101, gw, port, 1000, 0, 2));
 	await until(() => o2.length === 1);
 	const sa = o2.shift()!;
@@ -442,10 +456,6 @@ test("through NetStack and the direct backend: SYN-ACK before the ClientHello, b
 	await until(() => o2.some((r) => (r.flags! & 4) !== 0));
 	assert.equal(Buffer.concat(got).length, h.length, "nothing more reached the server");
 	assert.equal(sockets.length, 1, "the refused one never connected");
-	stack.close();
-	s2.close();
-	for (const s of sockets) s.destroy();
-	srv.close();
 });
 
 test("over Wisp: the policy sees the placeholder address, its looked-up name and the SNI; connectByName sends the SNI to the server", async () => {

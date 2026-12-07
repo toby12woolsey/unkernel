@@ -3,7 +3,7 @@
 // Test helpers for the network stack: synthetic guest frames, a stack whose
 // output is parsed and checksum-checked, a TCP echo run, a fake Wisp server.
 import assert from "node:assert/strict";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { NetStack, ip4, type NetBackend } from "../js/core/net.ts";
 import { wispBackend, type WispBackend } from "../js/core/net-wisp.ts";
@@ -98,10 +98,34 @@ export function parse(f: Uint8Array): Parsed {
 	return r;
 }
 
+/**
+ * Parse every frame the stack emits into `out`. A frame that fails parse()
+ * (a bad checksum) fails the test: NetStack.send() logs and drops an
+ * exception from its input path, so the error of a frame emitted while a
+ * guest frame is handled is thrown again from send(), and from every later
+ * send() once any frame was bad.
+ */
+export function checkFrames(stack: NetStack, out: Parsed[]): void {
+	let bad: unknown;
+	stack.output = (f) => {
+		try {
+			out.push(parse(f));
+		} catch (e) {
+			bad ??= e;
+			throw e;
+		}
+	};
+	const send = stack.send.bind(stack);
+	stack.send = (frame) => {
+		send(frame);
+		if (bad !== undefined) throw bad;
+	};
+}
+
 export function mkStack(backend: Partial<NetBackend>): { stack: NetStack; out: Parsed[] } {
 	const out: Parsed[] = [];
 	const stack = new NetStack({ backend: backend as NetBackend, hostLoopback: true });
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	return { stack, out };
 }
 
@@ -115,13 +139,27 @@ export const until = async (cond: () => boolean, ms = 3000): Promise<void> => {
 
 /** A 300 KB echo through `backend` to a local server: handshake, TSO-sized segments, FIN both ways. */
 export async function echoTest(backend: NetBackend): Promise<void> {
+	const sockets = new Set<Socket>();
 	const srv = createServer({ allowHalfOpen: true }, (s) => {
+		sockets.add(s);
+		s.on("close", () => sockets.delete(s));
 		s.on("data", (d) => s.write(d));
 		s.on("end", () => s.end());
 	});
 	await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
 	const port = (srv.address() as AddressInfo).port;
 	const { stack, out } = mkStack(backend);
+	// A failed check must not leave the server or a connection open: that would keep the test file from ending.
+	try {
+		await echo(stack, out, port);
+	} finally {
+		for (const s of sockets) s.destroy();
+		srv.close();
+		try { stack.close(); } catch {} // its resets are parsed too: keep the first failure
+	}
+}
+
+async function echo(stack: NetStack, out: Parsed[], port: number): Promise<void> {
 	const gw = ip4("10.0.2.2");
 	const mssWs = [2, 4, 0x05, 0xb4, 1, 3, 3, 7];
 	stack.send(tcp(40002, gw, port, 1000, 0, 2, undefined, mssWs));
@@ -166,7 +204,6 @@ export async function echoTest(backend: NetBackend): Promise<void> {
 	for (const g of got) { all.set(g, o); o += g.length; }
 	assert.deepEqual(all, data);
 	await until(() => stack.tcp.size === 0);
-	srv.close();
 }
 
 /**

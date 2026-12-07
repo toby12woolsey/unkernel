@@ -16,7 +16,7 @@ import { wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
-import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
+import { GUEST, GUEST_MAC, checkFrames, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
 
 test("Internet checksum covers short and full-size packets at an odd offset", () => {
 	const bytes = Uint8Array.from({ length: 65537 }, (_, i) => (i * 73 + (i >>> 8)) & 255);
@@ -180,13 +180,15 @@ test("UDP flows: idle ones expire, the least recently used goes past the limit",
 	stack.close();
 });
 
-test("UDP through the direct backend: an echo via the gateway, port unreachable from a closed port", async () => {
+test("UDP through the direct backend: an echo via the gateway, port unreachable from a closed port", async (t) => {
 	const srv = dgram.createSocket("udp4");
+	t.after(() => srv.close());
 	srv.on("message", (m, rinfo) => srv.send(m, rinfo.port, rinfo.address));
 	await new Promise<void>((r) => srv.bind(0, "127.0.0.1", r));
 	const port = srv.address().port;
 	const b = directBackend();
 	const { stack, out } = mkStack(b);
+	t.after(() => { try { stack.close(); } finally { b.close!(); } });
 	const gw = ip4("10.0.2.2");
 	const big = new Uint8Array(4000).map((_, i) => i & 255); // more than an MTU: one frame to the guest
 	stack.send(udp(5353, gw, port, new TextEncoder().encode("hello")));
@@ -213,9 +215,6 @@ test("UDP through the direct backend: an echo via the gateway, port unreachable 
 	let err: Error | null = null;
 	b.udp!({ host: "127.0.0.1", port: 0 }, { onMessage() {}, onClose(e) { err = e; } }).send(new Uint8Array(1));
 	assert.equal((err as { code?: string } | null)?.code, "ERR_SOCKET_BAD_PORT");
-	stack.close();
-	b.close!();
-	srv.close();
 });
 
 test("UDP through Wisp: a stream per flow, a packet per datagram, a refused one is port unreachable", async () => {
@@ -350,7 +349,7 @@ test("TCP echo through the direct backend: handshake, data both ways, close", as
 	await echoTest(directBackend());
 });
 
-test("TCP retransmits unacknowledged data after the RTO and respects the guest window", async () => {
+test("TCP retransmits unacknowledged data after the RTO and respects the guest window", async (t) => {
 	let ev!: NetConnectionEvents;
 	const fake: Partial<NetBackend> = {
 		connect(_, e) {
@@ -360,6 +359,7 @@ test("TCP retransmits unacknowledged data after the RTO and respects the guest w
 		},
 	};
 	const { stack, out } = mkStack(fake);
+	t.after(() => stack.close()); // its retransmission timer would keep the file running
 	const dst = ip4("93.184.215.14");
 	// No window scaling; the guest advertises 65535 but only acks the SYN.
 	stack.send(tcp(40005, dst, 80, 1, 0, 2, undefined, [2, 4, 0x05, 0xb4]));
@@ -374,7 +374,6 @@ test("TCP retransmits unacknowledged data after the RTO and respects the guest w
 	await until(() => out.length > 0, 2500);
 	assert.equal(out[0]!.seq, iss + 1, "go back N from snd_una");
 	out.splice(0);
-	stack.close();
 });
 
 test("Wisp backend: fake DNS, flow-controlled writes, clean and refused closes", async () => {
@@ -514,7 +513,7 @@ function tunStack(backend: Partial<NetBackend> = {}) {
 	const tun = new FakeTunnel();
 	const out: ReturnType<typeof parse>[] = [];
 	const stack = new NetStack({ backend: backend as NetBackend, tunnel: tun });
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	return { stack, tun, out };
 }
 
@@ -701,7 +700,7 @@ test("tunnel: a RemoteTunnel routes and resolves from its config and posts packe
 	assert.ok(rt.routesIPv4(NOWHERE));
 	const out: ReturnType<typeof parse>[] = [];
 	const stack = new NetStack({ backend: {} as NetBackend, tunnel: rt });
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	stack.send(tcp(40000, PEER, 22, 1, 0, 2));
 	stack.send(tcp(40000, NOWHERE, 22, 1, 0, 2));
 	assert.equal(out.length, 1, "no route for .99");
@@ -724,7 +723,7 @@ test("tunnel: the stack's own ranges never go into it, even under a peer's 10.0.
 		backend: { connect: () => { connects++; return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 }; }, lookup: async () => { lookups++; return ["1.2.3.4"]; } } as unknown as NetBackend,
 		tunnel: rt, hostLoopback: true,
 	});
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	const q = Uint8Array.from([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, ...new TextEncoder().encode("example"), 3, 99, 111, 109, 0, 0, 1, 0, 1]);
 	stack.send(udp(5353, ip4("10.0.2.3"), 53, q));
 	stack.send(tcp(40001, ip4("10.0.2.2"), 8080, 1, 0, 2));
@@ -751,7 +750,7 @@ test("tunnel: before it has an address (and after it lost it) its ranges get ICM
 		backend: { connect: () => { connects++; throw new Error("no"); }, lookup: async () => { lookups++; return ["1.2.3.4"]; } } as unknown as NetBackend,
 		tunnel: rt,
 	});
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	stack.send(tcp(40000, ip4("100.101.102.103"), 22, 1000, 0, 2));
 	assert.equal(connects, 0);
 	assert.equal(out.length, 1);
@@ -922,7 +921,7 @@ function exitStack() {
 		} as unknown as NetBackend,
 		tunnel: tun, hostLoopback: true,
 	});
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	return { stack, tun, out, lookups, conns };
 }
 
@@ -1060,7 +1059,7 @@ test("exit node: a RemoteTunnel claims 0.0.0.0/0, routes it only while the exit 
 	const out: ReturnType<typeof parse>[] = [];
 	const lookups: string[] = [];
 	const stack = new NetStack({ backend: { connect: () => assert.fail("no backend"), lookup: async (n: string) => { lookups.push(n); return ["1.2.3.4"]; } } as unknown as NetBackend, tunnel: rt });
-	stack.output = (f) => out.push(parse(f));
+	checkFrames(stack, out);
 	assert.ok(rt.routesIPv4(ip4("93.184.215.14")));
 	assert.deepEqual(rt.exitDNS, []);
 	stack.send(tcp(40000, ip4("93.184.215.14"), 80, 1, 0, 2));
