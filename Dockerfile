@@ -42,16 +42,16 @@ RUN npm install --global pnpm@12.14.0 \
  && pnpm install --frozen-lockfile
 
 # Reuse verified release assets and build the new guest from this checkout.
-ARG KW_BUNDLE_URL=https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/unkernel.wasm
-ARG KW_BUNDLE_SHA256=afc466ff6a95373c20806ca3f78def37481f80556c396cddfec0cf6cd9e80fae
+ARG KW_BUNDLE_URL=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6/unkernel.wasm
+ARG KW_BUNDLE_SHA256=462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b
 RUN set -eu; \
-    release=https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7; \
+    release=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6; \
     fetch() { curl -fsSL --retry 3 "$1" -o "$2"; printf '%s  %s\n' "$3" "$2" | sha256sum -c -; }; \
     mkdir -p vendor/build/bundle vendor/build/distro vendor/build/gl-wasm vendor/build/vk; \
     fetch "$KW_BUNDLE_URL" vendor/build/bundle/unkernel.wasm "$KW_BUNDLE_SHA256"; \
-    fetch "$release/alpine.erofs" vendor/build/distro/alpine.erofs 2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395; \
-    fetch "$release/debian.erofs" vendor/build/distro/debian.erofs 3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450; \
-    fetch "$release/distros.json" /tmp/released-distros.json a9040dbdb94399e183118b2d789edbca8082f53ff76bc264d099df0978319bf5; \
+    fetch "$release/alpine.erofs" vendor/build/distro/alpine.erofs 562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc; \
+    fetch "$release/debian.erofs" vendor/build/distro/debian.erofs 15c80aff5089bf6cbcd82964bcecafa1bea5086aa526170bcbd4974b947cdf78; \
+    fetch "$release/distros.json" /tmp/released-distros.json dfc6d8fa14157817715307b45925764fd30ccd0a7bacc7ececda778d1adf2d01; \
     node --input-type=module -e ' \
       import { readFileSync, writeFileSync } from "node:fs"; \
       const release = JSON.parse(readFileSync("/tmp/released-distros.json", "utf8")); \
@@ -62,7 +62,7 @@ RUN set -eu; \
       }'; \
     fetch "$release/virgl.mjs" vendor/build/gl-wasm/virgl.mjs ab244c6bbd34b22a36a3042b01acb92412d109ef7f6ca61c41abc1b2d8276115; \
     fetch "$release/virgl.wasm" vendor/build/gl-wasm/virgl.wasm 8d0fa5ff9ac7c9360f82fd3d88b530e2d9510076d0d6fef0a7ff2cb344d35979; \
-    fetch "$release/kwvk-naga.wasm" vendor/build/vk/kwvk-naga.wasm 03231fb0ca6ce2214b9152739e6589c7713c6c2dba1f1226d0fb974ca8731f63; \
+    fetch "$release/kwvk-naga.wasm" vendor/build/vk/kwvk-naga.wasm 62e1aaeb43fcff7eb0696137816f6f3de628294565f44d89e73e672c51c0efae; \
     KW_DISTRO_FORMATS=erofs guest/build.sh distro ubuntu \
  && UNKERNEL_TEST_UBUNTU_PREFETCH=1 pnpm test:distro \
  && pnpm test:block

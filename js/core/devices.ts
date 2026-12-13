@@ -59,6 +59,8 @@ export interface FileDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Writes go to an in-memory overlay and are lost at exit (the CLI's --snapshot). */
 	snapshot?: boolean;
+	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	sha256?: string;
 }
 
 /** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
@@ -73,6 +75,12 @@ export interface HttpDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Bytes to fetch ahead at open, in one streaming request (HttpBaseOptions.prefetch); default: what the image's distro header says; false: none. */
 	prefetch?: number | false;
+	/** Check every range against the image's size only, not its ETag or Last-Modified (HttpBaseOptions.ignoreValidator): for hosts whose edge nodes disagree on them, such as GitHub Pages. */
+	ignoreValidator?: boolean;
+	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
+	cacheTurns?: boolean;
+	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	sha256?: string;
 }
 
 /** The persistent data disk (browsers: IndexedDB or OPFS; see js/web/disk.ts openDataDisk()). */
@@ -178,7 +186,7 @@ export interface DeviceRegistry {
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},
@@ -229,8 +237,9 @@ export async function closeDisks(disks: BlockDevice[]): Promise<void> {
 }
 
 /**
- * Build the disks. Independent HTTP reads start together. Other factories
- * retain their order, including those that claim a persistent store.
+ * Open disks concurrently, serializing claims on persistent stores.
+ * Independent HTTP failures need not wait for stalled downloads. Other
+ * errors are reported in spec order after their opens settle.
  * Return the devices and skipped specs in the caller's order.
  */
 export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
@@ -258,13 +267,19 @@ export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, r
 		}
 	}
 	let previous: Promise<unknown> = Promise.resolve();
-	const results = await Promise.all(items.map((item, index): Promise<Built> => {
+	const opens = items.map((item, index): Promise<Built> => {
 		if (!isDiskSpec(item)) return Promise.resolve({ disk: item });
-		if (item.kind === "http" && (!item.persist || item.readOnly)) return build(item, index);
+		if (item.kind !== "data" && !(item.kind === "http" && item.persist && !item.readOnly)) return build(item, index);
 		const next = previous.then(() => build(item, index));
 		previous = next;
 		return next;
-	})).catch(async (error: unknown) => {
+	});
+	const independent = items.some((item) => isDiskSpec(item) && item.kind === "http" && (!item.persist || item.readOnly));
+	const opened = independent ? Promise.all(opens) : Promise.allSettled(opens).then((all) => all.map((r) => {
+		if (r.status === "rejected") throw r.reason;
+		return r.value;
+	}));
+	const results = await opened.catch(async (error: unknown) => {
 		failed = { error };
 		await closeDisks([...owned]);
 		throw error;

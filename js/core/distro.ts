@@ -12,8 +12,15 @@
 // machine snapshots: the file system type, size, superblock UUID and label,
 // and a hash of the first 64 KiB (superblock and the metadata after it),
 // read once at open. The underlying disk's stamp (a file's size and mtime,
-// an HTTP image's URL, size and ETag) is checked too. A complete digest can
-// also validate identical bytes from a different source.
+// an HTTP image's URL, size and ETag) is checked too, so a snapshot is
+// refused on restore with another image, or the same file rebuilt. A
+// caller that knows the image's SHA-256 (distros.json; a spec's `sha256`)
+// gives it instead of that stamp, so the snapshot restores with the same
+// image from another place (a file in Node, a URL on another host). The
+// hash is the caller's word, as an ETag is the server's; an HTTP image is
+// still held to the ETag it first had (HttpBase strict; by its size only
+// with ignoreValidator). Without a supplied hash, sealing can also compute
+// a digest to verify the same bytes when restoring from another source.
 //
 // The distro header: guest/lib/image.sh writes one into the first 1024
 // bytes of an erofs image, which erofs (and ext4) leave unused (the
@@ -38,8 +45,8 @@
 // without a header is read lazily, as before. The header is part of the
 // first 64 KiB, so it is part of the identity.
 
-import { F_RO, readDistroHeader, type BlockDevice, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
-import { DEVICE_SPEC_VERSION, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec } from "./devices.ts";
+import { F_RO, readDistroHeader, type BlockDevice, type DirectReadSpec, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
+import { DEVICE_SPEC_VERSION, buildDisks, closeDisks, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec, type SkippedDisk } from "./devices.ts";
 import { BootError } from "./load.ts";
 
 /**
@@ -87,6 +94,8 @@ export interface DistroInfo {
 	size: number;
 	/** The content identity a snapshot records (see DistroDisk). */
 	identity: string;
+	/** The SHA-256 the caller gave (hex): the stamp a snapshot records instead of the underlying disk's. */
+	sha256?: string;
 	/** From its distro header (see the file comment), if it has one: the distro's name, the image id and the prefetch size. */
 	distro?: string;
 	image?: string;
@@ -151,8 +160,12 @@ export class DistroDisk implements BlockDevice {
 		if (inner.blockSize) this.blockSize = inner.blockSize;
 	}
 
-	/** Wrap `inner` (a DistroDisk is returned as it is). `name` is for messages (default: what its snapshot state says). */
-	static async open(inner: BlockDevice, { name, log }: { name?: string; log?: (msg: string) => void } = {}): Promise<DistroDisk> {
+	/**
+	 * Wrap `inner` (a DistroDisk is returned as it is). `name` is for
+	 * messages (default: what its snapshot state says); `sha256`, the
+	 * image's SHA-256 in hex, replaces the underlying disk's stamp.
+	 */
+	static async open(inner: BlockDevice, { name, log, sha256 }: { name?: string; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 		if (inner instanceof DistroDisk) return inner;
 		name ??= stampOf(inner)?.name ?? "the distro image";
 		const head = new Uint8Array(Math.min(HEAD, inner.size));
@@ -160,12 +173,13 @@ export class DistroDisk implements BlockDevice {
 		if (r instanceof Promise) await r;
 		const fs = probeDistro(head);
 		if (!fs) throw new Error(`${name} is neither an erofs nor an ext4 image`);
+		if (sha256 !== undefined && !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`${name}: sha256 must be 64 lowercase hex digits`);
 		if (fs.label !== "kwroot")
 			(log ?? ((m: string) => console.warn(m)))(`[host] distro: ${name} is labelled "${fs.label}", not "kwroot": the base initramfs will not find it`);
 		const identity = `distro ${fs.fs} size=${inner.size} uuid=${fs.uuid} label=${fs.label} head=${hash53(head)}`;
 		const h = readDistroHeader(head, inner.size);
 		const hint = h ? { distro: h.distro, image: h.image, prefetch: h.prefetch } : {};
-		return new DistroDisk(inner, { name, ...fs, size: inner.size, identity, ...hint });
+		return new DistroDisk(inner, { name, ...fs, size: inner.size, identity, ...(sha256 ? { sha256 } : {}), ...hint });
 	}
 
 	/** What an image over HTTP fetched (requests, bytes, the prefetch: HttpBaseStats); undefined for a file. */
@@ -177,11 +191,16 @@ export class DistroDisk implements BlockDevice {
 		return this.inner.read(off, views);
 	}
 
+	directRead(): DirectReadSpec | undefined {
+		return this.inner.directRead?.();
+	}
+
 	write(): never {
 		throw new Error("the distro image is read-only");
 	}
 
 	snapshotState(): DiskSnapshotState {
+		if (this.info.sha256) return { name: this.info.name, identity: this.info.identity, gen: 0, stamp: "sha256=" + this.info.sha256 };
 		const stamp = stampOf(this.inner)?.stamp;
 		const contentDigest = this.#digest?.stamp === stamp ? this.#digest?.value : undefined;
 		return { name: this.info.name, identity: this.info.identity, gen: 0, stamp, contentDigest };
@@ -228,6 +247,7 @@ export class DistroDisk implements BlockDevice {
 
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
 		const state = this.snapshotState();
+		if (this.info.sha256) return { state, done: Promise.resolve() };
 		const done = this.verifySnapshotContent().then((digest) => { state.contentDigest = digest; }, () => {
 			// A portable digest is optional when saving. Keep the original
 			// source's identity and stamp if the image cannot be read in time.
@@ -298,9 +318,26 @@ export async function openDistro(src: DistroSource, registry: DeviceRegistry | u
 		throw e instanceof BootError ? new BootError(e.stage, `distro: ${e.message}`, { cause: e }) : new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
 	try {
-		return { disk: await DistroDisk.open(dev, { name, log: ctx.log }), owned };
+		return { disk: await DistroDisk.open(dev, { name, log: ctx.log, sha256: owned ? (item as { sha256?: string }).sha256 : undefined }), owned };
 	} catch (e) {
 		if (owned) try { await dev.close?.(); } catch {}
 		throw new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
+}
+
+/**
+ * Open the distro option (if any, openDistro()) and build `items`
+ * (buildDisks()) at the same time. A failure is the distro's if it failed
+ * (it is the first disk), else the disks'; what the other opened is closed.
+ */
+export async function openDisks(src: DistroSource | undefined, items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
+	ctx: Omit<DeviceContext, "index">, toSpec?: (src: string | URL) => DiskSpec): Promise<{ distro?: { disk: DistroDisk; owned: boolean }; disks: BlockDevice[]; skipped: SkippedDisk[] }> {
+	const [distro, built] = await Promise.allSettled([
+		src === undefined ? undefined : openDistro(src, registry, ctx, toSpec),
+		buildDisks(items, registry, ctx),
+	]);
+	if (distro.status === "fulfilled" && built.status === "fulfilled") return { distro: distro.value, ...built.value };
+	if (distro.status === "fulfilled" && distro.value?.owned) await closeDisks([distro.value.disk]);
+	if (built.status === "fulfilled") await closeDisks(built.value.disks.filter((d) => !items.includes(d)));
+	throw distro.status === "rejected" ? distro.reason : (built as PromiseRejectedResult).reason;
 }

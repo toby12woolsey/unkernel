@@ -46,7 +46,15 @@ kernel (SMP, below).
   (`kw_park_abort()`), which would otherwise run on in user mode. It stays
   counted frozen while parked (`cgroup.events` keeps `frozen 1`). Without
   this a frozen cgroup (Android freezes every cached app) made every cycle
-  fail with -EBUSY naming one of its tasks.
+  fail with -EBUSY naming one of its tasks. A vfork child
+  (`current->vfork_done` set) neither parks nor leaves the freezer's trap
+  until it has exec'd or exited: its parent sleeps in
+  `wait_for_vfork_done()` until then, where it cannot park, so a parked
+  child would keep it there until the cycle failed. The child runs on (a
+  PATH search, posix_spawn's file actions) and the cycle waits for both;
+  a frozen one stays in its trap, so a cycle fails while it is frozen.
+  Without this a cycle requested while a program started another through
+  vfork or posix_spawn failed with -EBUSY after 2 s, naming the parent.
 - **Kernel threads**: kwparkd wakes those sleeping in `TASK_INTERRUPTIBLE`
   or `TASK_IDLE` (never plain D-state sleeps: `kthread()`'s wait for its
   first wakeup has no loop). Each loop has a `kw_park_point(fn, arg)` where
@@ -56,7 +64,10 @@ kernel (SMP, below).
   `woke_up`, idle), `rescuer_thread`, `smpboot_thread_fn`, devtmpfsd
   (`devtmpfs_work_fn`), oom_reaper, kcompactd (`kcompactd_loop`), kswapd
   (`kswapd_loop`), khvcd, kjournald2 (`kjournald2_loop`), ext4lazyinit
-  (`ext4_lazyinit_thread`, at its loop top) and on SMP the TREE_RCU
+  (`ext4_lazyinit_thread`, at its loop top), psimon (`psi_rtpoll_loop`: the
+  PSI poll worker, which exists while a privileged task holds a trigger on
+  `/proc/pressure/*` or a cgroup's pressure file, as systemd does) and on
+  SMP the TREE_RCU
   grace-period kthread (`rcu_gp_kthread_loop`). Waits that a wakeup does not
   end (`wait_event*()`) also end on `kw_park_pending()`, and the loop then
   skips its work. **A new kernel thread (a driver, a config option) needs

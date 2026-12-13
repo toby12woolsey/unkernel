@@ -297,8 +297,7 @@ function compareSnapshotDisks(saved: DiskSnapshotState[], disks: BlockDevice[], 
 			if (s.stamp === undefined && now.stamp === undefined)
 				return `disk ${diskName(i)} (${now.name}) could not verify the distro contents`;
 		}
-		if ((now.stamp ?? "") !== (s.stamp ?? ""))
-			return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
+		if ((now.stamp ?? "") !== (s.stamp ?? "")) return stampMismatch(`disk ${diskName(i)} (${now.name})`, s, now);
 	}
 	return null;
 }
@@ -320,6 +319,21 @@ export async function verifySnapshotDisks(saved: DiskSnapshotState[], disks: Blo
 		}
 	}
 	return compareSnapshotDisks(saved, disks, verified);
+}
+
+/**
+ * Why a disk with the snapshot's identity and generation has another
+ * stamp. A distro image's stamp is its SHA-256 when the caller gave one
+ * (DistroDisk), else the underlying disk's, which differs between a file
+ * and a URL of the same image: the message says which case it is.
+ */
+function stampMismatch(disk: string, s: DiskSnapshotState, now: DiskSnapshotState): string {
+	const was = /^sha256=(.*)$/.exec(s.stamp ?? "")?.[1], is = /^sha256=(.*)$/.exec(now.stamp ?? "")?.[1];
+	if (was && is) return `${disk} was given the SHA-256 ${is}, the snapshot's image has ${was}`;
+	if (was) return `${disk}: the snapshot knows this image by its SHA-256 (${was}): give that as the distro's sha256`;
+	if (is) return `${disk} was given a SHA-256, but the snapshot knows this image by its source (${s.stamp ?? "-"}): restore without sha256`;
+	const changed = `${disk} was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
+	return s.identity.startsWith("distro ") ? `${changed}, or it is the same image from another file or URL (a snapshot taken with the image's sha256 restores from any copy)` : changed;
 }
 
 const PAGE = 4096;
