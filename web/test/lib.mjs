@@ -51,14 +51,21 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
 		child = spawn(process.execPath, [entry], { cwd: webDir, stdio, env: { ...allEnv, PORT: String(port), ...(host ? { NITRO_HOST: host } : {}) } });
 	}
 	const exited = new Promise((r) => child.once("exit", r));
-	for (let i = 0; ; i++) {
-		try { if ((await fetch(`http://127.0.0.1:${port}/`)).ok) break; } catch {}
-		if (child.exitCode !== null) throw new Error(`the ${dev ? "dev" : "built"} server exited with code ${child.exitCode}`);
-		if (i === 300) {
+	const deadline = performance.now() + 30000;
+	for (;;) {
+		if (child.exitCode !== null || child.signalCode !== null)
+			throw new Error("server exited before it was ready: " + (child.signalCode ?? child.exitCode));
+		const remaining = Math.ceil(deadline - performance.now());
+		if (remaining <= 0) {
 			child.kill();
 			await Promise.race([exited, sleep(2000)]);
 			throw new Error(`the ${dev ? "dev" : "built"} server did not answer on port ${port} within 30 s`);
 		}
+		try {
+			const response = await fetch("http://127.0.0.1:" + port + "/", { signal: AbortSignal.timeout(Math.min(remaining, 1000)) });
+			await response.body?.cancel();
+			if (response.ok) break;
+		} catch {}
 		await sleep(100);
 	}
 	return {
@@ -85,7 +92,9 @@ export async function openPage(name, { shots, profile } = {}) {
 		try { target = (await (await fetch(`http://127.0.0.1:${dport}/json/list`)).json()).find((t) => t.type === "page"); } catch {}
 	}
 	if (!target) { chrome.kill(); throw new Error("chrome did not start"); }
-	const page = await attachTarget(target, name, { shots });
+	let page;
+	try { page = await attachTarget(target, name, { shots }); }
+	catch (e) { chrome.kill(); throw e; }
 	page.newTab = async (tabName) => {
 		const t = await (await fetch(`http://127.0.0.1:${dport}/json/new?about:blank`, { method: "PUT" })).json();
 		const tab = await attachTarget(t, tabName, { shots });
@@ -110,11 +119,20 @@ async function attachTarget(target, name, { shots } = {}) {
 	await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
 	let id = 0;
 	const pending = new Map();
+	ws.onclose = () => {
+		for (const { reject, method } of pending.values()) reject(new Error("DevTools disconnected during " + method));
+		pending.clear();
+	};
 	const exceptions = [], consoleLines = [], listeners = [];
 	ws.onmessage = (m) => {
 		const msg = JSON.parse(m.data);
 		for (const l of listeners) l(msg);
-		if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+		if (msg.id && pending.has(msg.id)) {
+			const { resolve, reject, method } = pending.get(msg.id);
+			pending.delete(msg.id);
+			if (msg.error) reject(new Error(method + ": " + msg.error.message));
+			else resolve(msg);
+		}
 		if (msg.method === "Runtime.consoleAPICalled") {
 			const line = msg.params.args.map((a) => a.value ?? a.description).join(" ");
 			consoleLines.push(line);
@@ -126,9 +144,10 @@ async function attachTarget(target, name, { shots } = {}) {
 			if (verbose) console.error(`  [${name} exception]`, d.exception?.description ?? d.text);
 		}
 	};
-	const send = (method, params = {}) => new Promise((r) => {
-		pending.set(++id, r);
-		ws.send(JSON.stringify({ id, method, params }));
+	const send = (method, params = {}) => new Promise((resolve, reject) => {
+		if (ws.readyState !== WebSocket.OPEN) throw new Error("DevTools disconnected before " + method);
+		ws.send(JSON.stringify({ id: ++id, method, params }));
+		pending.set(id, { resolve, reject, method });
 	});
 	const evaluate = async (expr) => {
 		const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
@@ -148,19 +167,21 @@ async function attachTarget(target, name, { shots } = {}) {
 		},
 		// The page's thread on one CPU unless the URL says otherwise: the tests type
 		// through globalThis.kernel, which worker mode (the page's default) has not.
-		goto: (url) => {
+		async goto(url) {
 			const u = new URL(url);
 			if (!u.searchParams.has("worker")) u.searchParams.set("worker", "0");
 			if (!u.searchParams.has("cpus")) u.searchParams.set("cpus", "1");
 			// The page's own desktop theme, which the tests are written against (without a choice the page draws KDE: themes/index.ts).
 			if (!u.searchParams.has("desktop")) u.searchParams.set("desktop", "unkernel");
-			return send("Page.navigate", { url: u.href });
+			const response = await send("Page.navigate", { url: u.href });
+			if (response.result.errorText) throw new Error("navigation failed: " + response.result.errorText);
+			return response;
 		},
 		async waitFor(expr, what, ms = 90000) {
 			const end = performance.now() + ms;
 			let v;
 			while (performance.now() < end) {
-				try { v = await evaluate(expr); } catch { v = null; }
+				try { v = await evaluate(expr); } catch (e) { if (ws.readyState !== WebSocket.OPEN) throw e; v = null; }
 				if (v) return v;
 				await sleep(200);
 			}
@@ -192,7 +213,7 @@ async function attachTarget(target, name, { shots } = {}) {
 			// Chromium sometimes answers with an error (no frame yet, e.g. right
 			// after an emulation change): try again.
 			let r;
-			for (let i = 0; i < 5 && !(r = await send("Page.captureScreenshot", { format: "png" })).result?.data; i++) await sleep(200);
+			for (let i = 0; i < 5 && !(r = await send("Page.captureScreenshot", { format: "png" }).catch((e) => ({ error: e.message }))).result?.data; i++) await sleep(200);
 			if (!r.result?.data) throw new Error(`screenshot ${file} failed: ${JSON.stringify(r.error ?? r)}`);
 			const p = path.join(shots, file);
 			writeFileSync(p, Buffer.from(r.result.data, "base64"));

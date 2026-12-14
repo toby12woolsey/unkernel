@@ -161,6 +161,7 @@ const modes = [
   ["lockstep", runLockstep],
 ];
 if (jit32Module) modes.splice(4, 0, ["wasm32+jit", (elf, args) => runWasm(elf, args, jit32Module, createJitHost({ eager: true, mem32: true }))]);
+const compiled = new Set();
 const width = Math.max(...modes.map(([m]) => m.length));
 
 if (!haveQemu) console.log(`skipped a64 qemu comparison: ${qemu} not found (the runners are compared with the first one, ${modes[0][0]})`);
@@ -176,6 +177,7 @@ for (const c of cases) {
   let first = null; // without qemu, the first runner to exit as expected is the reference for the others
   for (const [mode, run] of modes) {
     const r = await run(elf, c.args);
+    if (r.jit) compiled.add(mode);
     const n = /instret=(\d+)/.exec(r.err)?.[1];
     if (mode === "wasm64") instret = n;
     let why = "";
@@ -189,6 +191,14 @@ for (const c of cases) {
       failed++;
       console.log(`FAIL a64 ${mode} ${c.guest}: ${why}\n--- stdout ---\n${r.out}--- stderr ---\n${r.err}`);
     } else console.log(`ok   a64 ${mode.padEnd(width)} ${c.guest.padEnd(12)} ${ref ? "= qemu" : first.mode === mode ? "" : `= ${first.mode}`} (${stats(r)})`);
+  }
+}
+// Tiny programs may finish before reaching the hot threshold, but the
+// whole corpus must exercise every enabled JIT configuration.
+for (const [mode] of modes) {
+  if (mode.includes("jit") && !compiled.has(mode)) {
+    console.log("FAIL a64 " + mode + ": no guest code was compiled");
+    failed++;
   }
 }
 if (jit32Note) {

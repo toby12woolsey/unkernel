@@ -8,12 +8,14 @@ const port = 19482;
 const guestPort = 8230;
 const origin = `http://127.0.0.1:${port}`;
 const server = await startServer({ port });
-let page = await openPage("ubuntu-recheck");
+let page;
 const evalCall = (fn, ...args) => page.evaluate(`(${fn})(...${JSON.stringify(args)})`);
 try {
+	page = await openPage("ubuntu-recheck");
 	await page.emulate({ width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 	await page.goto(`${origin}/?worker=1&cpus=1&data=0&net=1&mem=256&autosuspend=0&display=0`);
 	await page.waitFor("KW?.vm && document.getElementById('app').dataset.state === 'running'", "Ubuntu worker");
+	assert.ok(["shared", "messages"].includes(await page.evaluate("KW.vm.transport")), "Ubuntu must run in a worker");
 	const distro = await evalCall(async () => {
 		const out = await KW.vm.exec("/bin/sh", ["-c", ". /etc/os-release; printf '%s:%s:' \"$ID\" \"$VERSION_ID\"; uname -m"]);
 		return [out.exitCode, out.stdout.trim()];
@@ -106,9 +108,11 @@ try {
 			"test \"$(grep -c '^processor' /proc/cpuinfo)\" -eq 2",
 			"grep -q '^/dev/wdb /data ext4 ' /proc/mounts",
 			// Sector 4104 is the 4 KiB allocation bitmap of the first ext4 block group.
-			"dd if=/dev/wdb of=/dev/null bs=4096 skip=513 count=1 status=none",
+			"dd if=/dev/wdb of=/tmp/kw-bitmap bs=4096 skip=513 count=1 status=none",
+			'test "$(stat -c %s /tmp/kw-bitmap)" = 4096',
 			seeded ? "echo opfs-kept > /data/verify-wdb.txt" : "cat /data/verify-wdb.txt",
-			"if dmesg | grep -Ei 'I/O error.*wdb|EXT4-fs error.*wdb'; then exit 1; fi",
+			"dmesg > /tmp/kw-dmesg",
+			"if grep -Ei 'I/O error.*wdb|EXT4-fs error.*wdb' /tmp/kw-dmesg; then exit 1; else test $? -eq 1; fi",
 		].join("\n")], { user: "root", signal: AbortSignal.timeout(30000) }), seeded);
 		assert.equal(io.exitCode, 0, io.stderr + io.stdout);
 		if (seeded) assert.equal(await page.evaluate("KW.vm.sync({ timeout: 15000 })"), true);
@@ -116,6 +120,5 @@ try {
 	}
 	console.log("PASS Ubuntu SMP reads the OPFS data disk and keeps a file across reload");
 } finally {
-	await page.close();
-	await server.kill();
+	try { await page?.close(); } finally { await server.kill(); }
 }

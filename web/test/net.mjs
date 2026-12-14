@@ -20,6 +20,7 @@
 import { PROMPT, opt, openPage, startServer } from "./lib.mjs";
 
 const only = opt("only", "wisp,nonet").split(",");
+if (only.some((name) => !["wisp", "nonet"].includes(name))) throw new Error("--only expects wisp or nonet");
 const big = opt("big", "http://cachefly.cachefly.net/50mb.test");
 
 async function withPage(env, fn, query = "") {
@@ -54,19 +55,22 @@ if (only.includes("wisp")) await attempt("wisp", async () => {
 	await withPage({}, async ({ run, hostLog }) => {
 		let r = await run("ip -4 -o addr show eth0 | awk '{print $4}'; cat /etc/resolv.conf");
 		check("dhcp", /10\.0\.2\.15\/24/.test(r.out) && /nameserver 10\.0\.2\.3/.test(r.out), r.out.replace(/\n/g, " | "));
-		r = await run("sudo apk update 2>&1 | tail -1", 300000);
+		r = await run("(set -o pipefail && sudo apk update 2>&1 | tail -1)", 300000);
 		check("apk update", r.rc === 0 && /OK: \d+ distinct packages/.test(r.out), `${r.out} (${r.secs.toFixed(1)} s)`);
 		check("wisp server chosen", /wisp connected: \S+/.test(await hostLog()), (await hostLog()).match(/wisp connected: [^\n]*/)?.[0] ?? "no log line");
-		r = await run("sudo apk add tree >/dev/null && tree -L 1 /etc/apk | tail -1", 300000);
+		r = await run("(set -o pipefail && sudo apk add tree >/dev/null && tree -L 1 /etc/apk | tail -1)", 300000);
 		check("apk add tree", r.rc === 0 && /directories/.test(r.out), `${r.out} (${r.secs.toFixed(1)} s)`);
-		r = await run("wget -q -O- http://example.com | grep -o '<title>[^<]*'");
+		r = await run("(set -o pipefail && wget -q -O- http://example.com | grep -o '<title>[^<]*')");
 		check("wget http", r.rc === 0 && /Example Domain/.test(r.out), r.out);
-		r = await run("wget -q -O- https://example.com | grep -o '<title>[^<]*'");
+		r = await run("(set -o pipefail && wget -q -O- https://example.com | grep -o '<title>[^<]*')");
 		check("wget https", r.rc === 0 && /Example Domain/.test(r.out), `${r.out} (${r.secs.toFixed(1)} s)`);
-		r = await run(`wget -O /dev/null '${big}' 2>&1 | tail -1; grep eth0 /proc/net/dev | awk '{print $2}'`, 600000);
-		const bytes = Number(r.out.split(/\s+/).pop());
-		check("large download", r.rc === 0 && bytes > 1e6,
-			`${r.out.split("\n")[0]}; ${(bytes / 1048576).toFixed(1)} MiB received on eth0 in total; this download took ${r.secs.toFixed(1)} s incl. shell round trip`);
+		// Count this response only. The interface already received the apk index.
+		// BusyBox ash's pipefail preserves wget's failure even if wc succeeds.
+		const url = new URL(big).href.replaceAll("'", "'\\''");
+		r = await run(`(set -o pipefail && wget -q -O- '${url}' | wc -c)`, 600000);
+		const bytes = Number(r.out);
+		check("large download", r.rc === 0 && Number.isSafeInteger(bytes) && bytes > 1e6,
+			`wget pipeline exit ${r.rc}; ${(bytes / 1048576).toFixed(1)} MiB in ${r.secs.toFixed(1)} s`);
 		r = await run("wget -q -T 10 -O- http://nonexistent.invalid/ 2>&1", 60000);
 		check("unresolvable name fails", r.rc !== 0 && r.secs < 30, `${r.out} (${r.secs.toFixed(1)} s)`);
 	});
@@ -75,6 +79,8 @@ if (only.includes("wisp")) await attempt("wisp", async () => {
 if (only.includes("nonet")) await attempt("nonet", async () => {
 	console.log("== no network (?wisp=0)");
 	await withPage({}, async ({ run }) => {
+		const link = await run("test ! -e /sys/class/net/eth0");
+		check("no guest eth0", link.rc === 0, link.out);
 		const r = await run("wget -q -T 5 -O- http://example.com 2>&1", 60000);
 		check("wget fails fast without network", r.rc !== 0 && r.secs < 20, `${r.out} (${r.secs.toFixed(1)} s)`);
 	}, "wisp=0");

@@ -57,7 +57,7 @@ const noZig = zigVersion.status !== 0 ? `no ${zig} on PATH` :
 	!zigVersion.stdout.startsWith("0.16.") ? `zig ${zigVersion.stdout.trim()}, not 0.16` : false;
 
 test("the embedded module is what the build command in simd.ts makes of simd.zig", { skip: noZig }, () => {
-	const source = readFileSync(path.join(root, "js/core/simd.ts"), "utf8");
+	const source = readFileSync(path.join(root, "js/core/simd.ts"), "utf8").replaceAll("\r\n", "\n");
 	const command = source.match(/^\/\/ (zig build-exe (?:.*\\\n\/\/ )*.*)$/m)![1]!.replace(/\\\n\/\/ /g, " ").trim().split(/\s+/);
 	const embedded = Uint8Array.from(source.match(/new Uint8Array\(\[([^\]]*)\]\)/)![1]!.split(",").filter((s) => s.trim()).map(Number));
 	const dir = mkdtempSync(path.join(tmpdir(), "kw-simd-"));

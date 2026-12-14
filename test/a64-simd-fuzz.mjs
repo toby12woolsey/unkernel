@@ -35,6 +35,7 @@ const args = process.argv.slice(2);
 const fpMode = args[0] === "--fp";
 if (fpMode) args.shift();
 const count = Number(args[0] ?? 20000);
+if (!Number.isSafeInteger(count) || count <= 0) throw new Error("count must be a positive integer");
 let seed = Number(args[1] ?? 1) >>> 0 || 1;
 const qemu = process.env.QEMU_AARCH64 ?? "qemu-aarch64";
 const elf = join(prefix, "guest", "a64", fpMode ? "simdfptest.elf" : "simdtest.elf");
@@ -100,11 +101,18 @@ const cl = spawnSync(join(prefix, "bin", "kwemu-a64-classify"), [file], { encodi
 await rm(dir, { recursive: true, force: true });
 if (cl.status !== 0) throw new Error(`kwemu-a64-classify failed: ${cl.stderr}`);
 const kw = new Map();
-for (const line of cl.stdout.trim().split("\n")) {
-  const [w, group, st] = line.split(" ");
+const classified = cl.stdout.trimEnd().split(/\r?\n/);
+if (classified.length !== words.size) throw new Error("classifier returned the wrong number of results");
+let index = 0;
+for (const word of words) {
+  const line = classified[index++];
+  const [w, group, st, handler, extra] = line.split(" ");
+  if (w !== word || !group || !["ok", "ILLEGAL"].includes(st) || !handler || extra !== undefined)
+    throw new Error("invalid classifier result for " + word + ": " + line);
   if (group === "simd_arith") kw.set(w, st === "ok");
 }
 const list = [...kw.keys()];
+if (!list.length) throw new Error("no words routed to simd_arith");
 
 // 2. qemu's view and results
 // the harness takes at most 64 argv and envp entries together (src/emu/harness.zig,
@@ -118,8 +126,13 @@ function runBatches(cmd, pre, mode, ws, size) {
     const st = fpMode ? [String(seed + i)] : [];
     const p = spawnSync(cmd, [...pre, elf, mode, ...st, ...batch], { encoding: "utf8", maxBuffer: 1 << 28 });
     if (p.status !== 0) throw new Error(`${cmd} exited ${p.status} (${p.signal ?? ""}) on ${[mode, ...st, ...batch].join(" ")}: ${p.stderr}`);
-    for (const line of p.stdout.trim().split("\n")) {
-      const [w, h] = line.split(" ");
+    const lines = p.stdout.trimEnd().split(/\r?\n/);
+    if (lines.length !== batch.length) throw new Error(cmd + " returned the wrong number of results");
+    for (const [j, line] of lines.entries()) {
+      const [w, h, extra] = line.split(" ");
+      const valid = (mode === "W" && h === "ILL") || /^[0-9a-f]{16}$/.test(h);
+      if (w !== batch[j] || extra !== undefined || !valid)
+        throw new Error(cmd + " returned an invalid result for " + batch[j] + ": " + line);
       out.set(w, h);
     }
   }

@@ -50,7 +50,6 @@ import { findChrome, opt, openPage as open, PROMPT, sleep, startServer } from ".
 const shots = opt("shots", path.join(process.env.TMPDIR ?? tmpdir(), "unkernel-shots"));
 const only = opt("only", "desktop,mobile,nojspi,fetch404,modfail,lowmem").split(",");
 const defaultDistro = process.env.KW_DEFAULT_DISTRO || "debian";
-mkdirSync(shots, { recursive: true });
 
 function lanIp() {
 	const explicit = opt("lan-ip");
@@ -61,7 +60,6 @@ function lanIp() {
 }
 
 const port = 18000 + Math.floor(Math.random() * 1000);
-const server = await startServer({ port });
 const chromePath = findChrome();
 const lan = lanIp();
 const openPage = (name) => open(name, { shots });
@@ -114,6 +112,20 @@ const SYSTEM_OPEN = "document.getElementById('system')?.classList.contains('open
 
 // --- scenarios -----------------------------------------------------------------
 const envs = {};
+// A genuine boot failure can produce the same UI. Require Chromium to
+// acknowledge the requested fault before accepting that error screen.
+function intercept(page, method, params) {
+	const attempts = [];
+	page.on((m) => {
+		if (m.method !== "Fetch.requestPaused") return;
+		attempts.push(page.send(method, { requestId: m.params.requestId, ...params }).catch((e) => e));
+	});
+	return async () => {
+		if (!attempts.length) throw new Error("no request intercepted for " + method);
+		for (const result of await Promise.all(attempts)) if (result instanceof Error) throw result;
+	};
+}
+
 const scenarios = {
 	async desktop(page) {
 		await page.emulate(DESKTOP);
@@ -370,11 +382,10 @@ const scenarios = {
 	async fetch404(page) {
 		await page.emulate(DESKTOP);
 		await page.send("Fetch.enable", { patterns: [{ urlPattern: "*/unkernel*.wasm*" }] });
-		page.on((m) => {
-			if (m.method === "Fetch.requestPaused") page.send("Fetch.fulfillRequest", { requestId: m.params.requestId, responseCode: 404, body: Buffer.from("not found\n").toString("base64") });
-		});
+		const verifyFault = intercept(page, "Fetch.fulfillRequest", { responseCode: 404, body: Buffer.from("not found\n").toString("base64") });
 		await page.goto(`http://127.0.0.1:${port}/`);
 		await page.waitFor("document.getElementById('app').dataset.state === 'error'", "error state", 20000);
+		await verifyFault();
 		const r = await page.evaluate(`({ open: ${SYSTEM_OPEN}, msg: document.getElementById('fatal-msg').textContent,
 			errors: KW.errors.map(e => e.kind + ': ' + e.message), kernelStage: KW.ui.stageState('kernel'), screen: KW.screenText() })`);
 		console.log(`  ${r.msg} (failed stage: ${r.kernelStage})`);
@@ -385,11 +396,10 @@ const scenarios = {
 	async modfail(page) {
 		await page.emulate(PHONE, { touch: true, ua: MOBILE_UA });
 		await page.send("Fetch.enable", { patterns: [{ urlPattern: "*/assets/boot-*.js*" }, { urlPattern: "*/src/boot.ts*" }] });
-		page.on((m) => {
-			if (m.method === "Fetch.requestPaused") page.send("Fetch.failRequest", { requestId: m.params.requestId, errorReason: "ConnectionReset" });
-		});
+		const verifyFault = intercept(page, "Fetch.failRequest", { errorReason: "ConnectionReset" });
 		await page.goto(`http://127.0.0.1:${port}/`);
 		await page.waitFor("document.getElementById('app').dataset.state === 'error'", "error state", 30000);
+		await verifyFault();
 		const r = await page.evaluate(`({ open: ${SYSTEM_OPEN}, msg: document.getElementById('fatal-msg').textContent,
 			boot: document.getElementById('tb-boot-msg')?.textContent })`);
 		const started = await page.evaluate("!!KW.started");
@@ -410,11 +420,15 @@ const scenarios = {
 	},
 };
 
+for (const name of only) {
+	if (!Object.hasOwn(scenarios, name)) throw new Error("unknown scenario " + name);
+}
+mkdirSync(shots, { recursive: true });
+const server = await startServer({ port });
 let failed = 0;
 try {
 	console.log(`chrome: ${chromePath}\nserver: ${server.kind}, http://127.0.0.1:${port}/ (LAN ${lan ?? "none found"})\nscreenshots: ${shots}`);
 	for (const name of only) {
-		if (!scenarios[name]) { console.log(`unknown scenario ${name}`); failed++; continue; }
 		console.log(`\n[${name}]`);
 		const page = await openPage(name);
 		try {

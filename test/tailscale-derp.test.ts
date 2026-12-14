@@ -8,7 +8,7 @@
 // WireGuard devices talking through it.
 //
 //   node --test test/tailscale-derp.test.ts
-import test, { describe } from "node:test";
+import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -424,7 +424,7 @@ describe("derp client (headscale)", { skip: existsSync(HEADSCALE) ? false : `no 
 		return c;
 	};
 
-	test("start headscale", async () => {
+	before(async () => {
 		hs = await startHeadscale();
 	});
 
@@ -540,7 +540,7 @@ describe("derp client (headscale)", { skip: existsSync(HEADSCALE) ? false : `no 
 		assert.deepEqual(pong.message.src, { ip: v4Mapped(127, 3, 3, 40), port: 999 });
 	});
 
-	test("stop", () => {
+	after(() => {
 		for (const c of clients) c.close();
 		hs?.stop();
 	});

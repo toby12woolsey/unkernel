@@ -61,7 +61,9 @@ import { annexBUnits, parseSps, unescapeRbsp } from "../js/core/va-h264.ts";
 const args = process.argv.slice(2);
 const opt = (n, d) => (args.includes(n) ? args[args.indexOf(n) + 1] : d);
 const port = Number(opt("--port", "8094"));
+const modes = ["worker", "messages", "inline", "video", "fallback"];
 const only = opt("--only");
+if (args.includes("--only") && !modes.includes(only)) throw new Error("--only expects " + modes.join(" or "));
 const chromeBin = opt("--chrome", process.env.CHROME || findChrome());
 const t0 = performance.now();
 const say = (s) => console.log(`[${((performance.now() - t0) / 1000).toFixed(1)}] ${s}`);
@@ -246,7 +248,7 @@ try {
 		await released(mode, before, "h264");
 	};
 
-	for (const mode of ["worker", "messages", "inline", "video", "fallback"]) {
+	for (const mode of modes) {
 		if (only && only !== mode) continue;
 		lines = [];
 		const url = `${base}/?distro=none&data=0&net=0&cpus=1&autosuspend=0&askleave=0&desktop=unkernel${mode === "inline" || mode === "video" || mode === "fallback" ? "&worker=0" : mode === "messages" ? "&worker=1&shared=0" : "&worker=1"}`;

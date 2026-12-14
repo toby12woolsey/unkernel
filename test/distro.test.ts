@@ -33,11 +33,20 @@ const bundled = module && bundledBoot(module);
 const shown = kernelFile.startsWith(root + path.sep) ? path.relative(root, kernelFile) : kernelFile;
 const noKernel = !kernelBytes ? `no ${shown} (kernel/build.sh base)` : !bundled?.initrd ? `${shown} has no bundled base initramfs` : false;
 
+const distroDir = path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro"));
+
+// The Ubuntu build explicitly requests this check. Do not let a missing
+// kernel, a changed image format or a missing image skip the entire suite.
+if (process.env.UNKERNEL_TEST_UBUNTU_PREFETCH === "1") {
+	assert.ok(!noKernel, String(noKernel));
+	assert.equal(format, "erofs", "Ubuntu prefetch requires an EROFS image");
+	assert.ok(existsSync(path.join(distroDir, "ubuntu.erofs")), "missing ubuntu.erofs for the requested prefetch check");
+}
+
 const tmp = mkdtempSync(path.join(tmpdir(), "unkernel-distro-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 const sha = (f: string) => createHash("sha256").update(readFileSync(f)).digest("hex");
 const MEM = 512, EXEC = { timeout: 120000 };
-const distroDir = path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro"));
 
 /** The test's copy of a distro image, and its hash at copy time; undefined if it is not built. */
 function image(name: string): { file: string; sha: string } | undefined {
@@ -535,7 +544,7 @@ for (const name of ["alpine", "debian", "ubuntu"]) {
 	});
 }
 
-test("openDistroDisk({ sha256 }): the hash is the snapshot's stamp, so the same image at another path restores and another image does not", async () => {
+test("openDistroDisk({ sha256 }): the snapshot stamp accepts the same hash at another path and rejects a different hash", async () => {
 	// The first 64 KiB are all DistroDisk.open() reads: an erofs superblock labelled kwroot.
 	const img = new Uint8Array(65536);
 	new DataView(img.buffer).setUint32(1024, 0xe0f5e1e2, true);
@@ -560,7 +569,7 @@ test("openDistroDisk({ sha256 }): the hash is the snapshot's stamp, so the same 
 	}
 });
 
-test("a distro snapshot taken on a file restores over HTTP when both sides give the image's sha256 (issue #125)", async () => {
+test("a file snapshot passes the HTTP disk identity check when both sides give the image's sha256 (issue #125)", async () => {
 	const img = new Uint8Array(65536);
 	new DataView(img.buffer).setUint32(1024, 0xe0f5e1e2, true);
 	img.set(new TextEncoder().encode("kwroot"), 1024 + 64);

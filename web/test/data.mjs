@@ -44,6 +44,7 @@ import { readKwsparse } from "../../js/core/kwsparse.ts";
 import { PROMPT, opt, openPage, sleep, startServer } from "./lib.mjs";
 
 const mb = Number(opt("mb", "4"));
+if (!Number.isSafeInteger(mb) || mb <= 0) throw new Error("--mb expects a positive integer");
 const TEMPLATE_BLOCKS = 554; // non-zero blocks of the empty kwdata file system (kernel/build.sh datadisk)
 
 const results = [];
@@ -90,8 +91,8 @@ try {
 	let r = await a.run(`sudo dmesg -n 1; sudo findfs LABEL=kwdata; ${MOUNT} && grep ' /mnt/kwdata ' /proc/mounts`);
 	check("the guest finds and mounts LABEL=kwdata", r.rc === 0 && /ext4/.test(r.out), r.out.replace(/\n/g, " | "));
 	const marker = `marker-${Date.now()}`;
-	r = await a.run(`echo ${marker} | sudo tee /mnt/kwdata/marker.txt >/dev/null; sudo dd if=/dev/urandom of=/mnt/kwdata/big bs=1M count=${mb} 2>/dev/null; ` +
-		"md5sum /mnt/kwdata/big | cut -d' ' -f1; sync", 300000);
+	r = await a.run(`echo ${marker} | sudo tee /mnt/kwdata/marker.txt >/dev/null && sudo dd if=/dev/urandom of=/mnt/kwdata/big bs=1M count=${mb} 2>/dev/null && ` +
+		`test "$(stat -c %s /mnt/kwdata/big)" = ${mb * 1048576} && md5sum /mnt/kwdata/big | cut -d' ' -f1 && sync`, 300000);
 	const md5 = r.out.split("\n").map((l) => l.trim()).find((l) => /^[0-9a-f]{32}$/.test(l));
 	check(`write a marker and ${mb} MiB, sync`, r.rc === 0 && !!md5, md5);
 	info = await diskInfo(a);
@@ -101,7 +102,7 @@ try {
 	check("the guest mounts /data itself, / is the overlay", /\/data ext4/.test(r.out) && /\/ overlay/.test(r.out), r.out);
 	// With the guest's writeback and journal commits slowed down, only the
 	// sync request (IRQ 4) gets this file onto the disk before the reload.
-	r = await a.run("echo 360000 | sudo tee /proc/sys/vm/dirty_expire_centisecs /proc/sys/vm/dirty_writeback_centisecs >/dev/null; " +
+	r = await a.run("echo 360000 | sudo tee /proc/sys/vm/dirty_expire_centisecs /proc/sys/vm/dirty_writeback_centisecs >/dev/null && " +
 		`sudo mount -o remount,commit=600 /data && echo ${marker} > ~/unsynced.txt`);
 	const synced = await a.evaluate("KW.sync({ timeout: 5000 })");
 	check("KW.sync() (the SDK's sync()) is confirmed by the kernel", r.rc === 0 && synced === true, String(synced));
@@ -109,7 +110,7 @@ try {
 	console.log("== 2. reload: the files persist, the disk opens lazily");
 	await load(a, home);
 	info = await diskInfo(a);
-	check("reattached without seeding, nothing loaded at boot", info.persistent && !info.seeded && info.stored > TEMPLATE_BLOCKS + mb * 256,
+	check("reattached without seeding or reading the entire disk", info.persistent && !info.seeded && info.stored > TEMPLATE_BLOCKS + mb * 256 && info.stats.storeBlocksRead < info.stored,
 		`${info.stored} stored, ${info.mem} in memory, ${info.stats.storeBlocksRead} blocks read so far`);
 	r = await a.run(`${MOUNT} && cat /mnt/kwdata/marker.txt && md5sum /mnt/kwdata/big | cut -d' ' -f1`);
 	check("marker and file survive the reload", r.out.includes(marker) && r.out.includes(md5), r.out.replace(/\n/g, " | "));

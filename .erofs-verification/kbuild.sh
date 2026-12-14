@@ -18,10 +18,23 @@ git init -q /tmp/linux
 git -C /tmp/linux remote add origin https://github.com/gregkh/linux.git
 timeout 180 git -C /tmp/linux fetch --depth 1 origin "$base"
 git -C /tmp/linux checkout --quiet --detach "$base"
+# Take the LZ4 routines from the same checkout used for Wasm Kbuild.
+# lz4.c supplies the host shims for page mappings and input padding.
+extract_lz4() {
+	sed -n '
+		/^static int z_erofs_oneshot_prepare_dstpages(/,/^}/p
+		/^static void \*z_erofs_lz4_handle_overlap(/,/^}/p
+		/^static const char \*__z_erofs_lz4_decompress(/,/^}/p
+		/^static void z_erofs_lz4_copy_out(/,/^}/p
+		/^static const char \*z_erofs_lz4_decompress(/,/^}/p
+	' /tmp/linux/fs/erofs/decompressor.c > "/tmp/$1.inc"
+}
+extract_lz4 baseline
 patches=/src/kernel/patches/linux
 mapfile -t series <"$patches/series"
 for i in "${!series[@]}"; do series[$i]="$patches/${series[$i]}"; done
 git -C /tmp/linux -c user.name=verification -c user.email=verification@localhost am "${series[@]}"
+extract_lz4 patched
 make_opts=(-C /tmp/linux O=/tmp/linux-out ARCH=wasm CROSS_COMPILE=wasm64-unknown-unknown-
 	LLVM=/src/kernel/tools/fake-llvm/ REAL_LLVM=/usr/lib/llvm-22/bin/
 	HOSTCC=gcc HOSTLDFLAGS=-fuse-ld=bfd)

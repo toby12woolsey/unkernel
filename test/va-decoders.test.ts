@@ -10,7 +10,7 @@
 // every picture must come out as its own, and the stalls (hold-timer
 // fires), fillers, flushes and restarts of each are reported.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { OutputModel } from "../js/core/va-h264.ts";
 import { prepareVa, startVa, type VaHost, type VaOptions } from "../js/core/va.ts";
 import { fakeWebCodecs, type FakeDecoderKind, guest, type Guest, h264Dec, h264Stream, type H264Pic, VP9_HIDDEN, VP9_INTER, VP9_KEY, vp9Dec } from "./va-fake.ts";
@@ -180,6 +180,7 @@ test("stats: what a report from real hardware needs, per context", async () => {
 	});
 });
 
-test("report", () => {
+after(() => {
+	if (!rows.length) return;
 	console.log(`\nfake decoder                       stream              stalls  fillers  flushes  restarts fallbacks  mode\n${rows.join("\n")}`);
 });

@@ -52,6 +52,7 @@ const mounts = { "/mnt/serial": { fs: nodeFs(dir), readOnly: true } };
 const TTYACM = "/mnt/serial/ttyacm";
 
 before(() => {
+	if (noDriver) return;
 	const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", path.join(dir, "ttyacm"), path.join(root, "test/serial/ttyacm.c")], { encoding: "utf8" });
 	assert.equal(cc.status, 0, `building ttyacm: ${cc.stderr}`);
 });

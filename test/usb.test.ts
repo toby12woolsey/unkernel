@@ -45,6 +45,7 @@ const mounts = { "/mnt/usb": { fs: nodeFs(dir), readOnly: true } };
 const USBTEST = "/mnt/usb/usbtest";
 
 before(() => {
+	if (noDriver) return;
 	const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", path.join(dir, "usbtest"), path.join(root, "test/usb/usbtest.c")], { encoding: "utf8" });
 	assert.equal(cc.status, 0, `building usbtest: ${cc.stderr}`);
 });

@@ -151,6 +151,7 @@ const timeout = Number(opt("--timeout", "900")) * 1000;
 const firefoxTest = args.includes("--firefox");
 const cpus = opt("--cpus", firefoxTest ? "4" : "1");
 const only = opt("--only", firefoxTest ? "worker" : "");
+if (args.includes("--only") && !["worker", "inline"].includes(only)) throw new Error("--only expects worker or inline");
 const shots = opt("--shots", "");
 const suspendTest = args.includes("--suspend");
 const all = args.includes("--all");

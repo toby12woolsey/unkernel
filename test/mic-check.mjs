@@ -34,7 +34,9 @@ import { findChrome, sleep, startServer } from "../web/test/lib.mjs";
 const args = process.argv.slice(2);
 const opt = (n, d) => (args.includes(n) ? args[args.indexOf(n) + 1] : d);
 const port = Number(opt("--port", "8093"));
+const modes = ["worker", "messages", "inline"];
 const only = opt("--only");
+if (args.includes("--only") && !modes.includes(only)) throw new Error("--only expects " + modes.join(" or "));
 const chromeBin = opt("--chrome", process.env.CHROME || findChrome());
 const t0 = performance.now();
 const say = (s) => console.log(`[${((performance.now() - t0) / 1000).toFixed(1)}] ${s}`);
@@ -117,7 +119,7 @@ try {
 	const exec = (cmd) => evaluate(`KW.vm.exec("sh", ["-c", ${JSON.stringify(cmd)}], { timeout: 120000 }).then((r) => r.stdout + r.stderr)`);
 	await send("Runtime.enable");
 
-	for (const mode of ["worker", "messages", "inline"]) {
+	for (const mode of modes) {
 		if (only && only !== mode) continue;
 		lines = [];
 		const url = `${base}/?distro=none&data=0&net=0&cpus=1&autosuspend=0&askleave=0&desktop=unkernel${mode === "inline" ? "&worker=0" : mode === "messages" ? "&worker=1&shared=0" : "&worker=1"}`;

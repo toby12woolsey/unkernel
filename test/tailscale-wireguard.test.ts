@@ -7,11 +7,11 @@
 // WG_GO_HELPER=path takes a prebuilt helper).
 //
 //   node --test test/tailscale-wireguard.test.ts
-import test, { describe } from "node:test";
+import test, { describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createSocket } from "node:dgram";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -523,27 +523,34 @@ func main() {
 }
 `;
 
-function goHelper(): string | null {
-	if (process.env.WG_GO_HELPER) return existsSync(process.env.WG_GO_HELPER) ? process.env.WG_GO_HELPER : null;
-	if (spawnSync("go", ["version"]).status !== 0) return null;
-	const dir = join(tmpdir(), `unkernel-wg-go-${process.getuid?.() ?? 0}`);
+function goHelper(t: TestContext): string | null {
+	if (process.env.WG_GO_HELPER) {
+		assert.ok(existsSync(process.env.WG_GO_HELPER), "WG_GO_HELPER does not exist: " + process.env.WG_GO_HELPER);
+		return process.env.WG_GO_HELPER;
+	}
+	const version = spawnSync("go", ["version"], { encoding: "utf8" });
+	if ((version.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return null;
+	if (version.error) throw version.error;
+	assert.equal(version.status, 0, version.stderr);
+	const dir = mkdtempSync(join(tmpdir(), "unkernel-wg-go-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
 	const bin = join(dir, "wghelper");
-	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "go.mod"), GO_MOD);
 	writeFileSync(join(dir, "main.go"), GO_MAIN);
 	const env = { ...process.env, GOFLAGS: "-mod=mod" };
 	const r = spawnSync("go", ["build", "-o", bin, "."], { cwd: dir, env, encoding: "utf8", timeout: 600_000 });
-	if (r.status !== 0) {
-		console.error(`wireguard-go helper build failed:\n${r.stderr}`);
-		return null;
-	}
+	if (r.error) throw r.error;
+	assert.equal(r.status, 0, `wireguard-go helper build failed:\n${r.stderr}`);
 	return bin;
 }
 
-const helper = goHelper();
 const hexOf = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
-test("interop with wireguard-go over UDP", { skip: helper ? false : "no go toolchain (or WG_GO_HELPER)", timeout: 60_000 }, async (t) => {
+test("interop with wireguard-go over UDP", { timeout: 660_000 }, async (t) => {
+	let child: ChildProcess | undefined;
+	t.after(() => child?.kill());
+	const helper = goHelper(t);
+	if (!helper) return t.skip("no go toolchain (or WG_GO_HELPER)");
 	const sock = createSocket("udp4");
 	await new Promise<void>((r) => sock.bind(0, "127.0.0.1", r));
 	t.after(() => sock.close());
@@ -572,13 +579,18 @@ test("interop with wireguard-go over UDP", { skip: helper ? false : "no go toolc
 	dev.setPeer(goPub, { allowedIPs: ["10.0.0.1/32"] });
 	sock.on("message", (m) => dev.receive(null, new Uint8Array(m.buffer, m.byteOffset, m.length)));
 
-	const child = spawn(helper!, [hexOf(goPriv), hexOf(x25519Public(priv)), `127.0.0.1:${sock.address().port}`], { stdio: ["pipe", "pipe", "inherit"] });
-	t.after(() => child.kill());
+	child = spawn(helper, [hexOf(goPriv), hexOf(x25519Public(priv)), `127.0.0.1:${sock.address().port}`], { stdio: ["pipe", "pipe", "inherit"] });
 	const lines = createInterface({ input: child.stdout! });
-	const nextLine = () => new Promise<string>((r) => lines.once("line", r));
-	const portLine = await nextLine();
-	goPort = Number(portLine.replace("port=", ""));
-	assert.ok(goPort > 0);
+	const portLine = await new Promise<string>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error("wireguard-go did not report its port")), 15_000);
+		child!.once("error", reject);
+		lines.once("close", () => reject(new Error("wireguard-go closed stdout before reporting its port")));
+		lines.once("line", resolve);
+		t.after(() => clearTimeout(timer));
+	});
+	assert.match(portLine, /^port=\d+$/);
+	goPort = Number(portLine.slice(5));
+	assert.ok(goPort > 0 && goPort <= 65535);
 
 	const waitFor = async (pred: () => boolean, what: string) => {
 		const deadline = Date.now() + 15_000;
