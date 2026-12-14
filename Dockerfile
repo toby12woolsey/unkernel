@@ -41,12 +41,20 @@ ENV PATH="/opt/zig:$PATH"
 
 WORKDIR /src
 
+# Bookworm's QEMU 7 disagrees on FJCVTZS. Use the static reference from
+# Trixie, which agrees with QEMU 11 on all 144 floating-point forms.
+FROM debian:trixie-slim AS qemu-reference
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends qemu-user \
+ && rm -rf /var/lib/apt/lists/*
+
 # Keep the CPU checks independent of the web and distro layers, so a
 # page-only change reuses the previous run. QEMU supplies the reference.
 FROM toolchain AS cpu-checks
 RUN apt-get update \
- && apt-get install -y --no-install-recommends qemu-user llvm-14 \
+ && apt-get install -y --no-install-recommends llvm-14 \
  && rm -rf /var/lib/apt/lists/*
+COPY --from=qemu-reference /usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64
 ENV PATH="/usr/lib/llvm-14/bin:$PATH"
 COPY build.zig build.zig.zon ./
 COPY src/ ./src/
@@ -104,6 +112,8 @@ RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
       test/audio*.test.ts test/camera*.test.ts test/display.test.ts test/output.test.ts \
       test/gl-gpu.test.ts test/vk.test.ts test/va*.test.ts test/*-host.test.ts \
       test/tailscale-crypto.test.ts test/tailscale-noise.test.ts test/tailscale-wireguard.test.ts \
+      test/tailscale-client.test.ts test/tailscale-control.test.ts test/tailscale-derp.test.ts test/tailscale-h2.test.ts \
+      test/tailscale-guest.test.ts test/tailscale-exit.test.ts \
  && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty \
  && UNKERNEL_TEST_CONCURRENCY=2 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
 RUN node --test --test-concurrency=1 test/profile.test.ts test/serial.test.ts test/usb.test.ts test/bluetooth.test.ts

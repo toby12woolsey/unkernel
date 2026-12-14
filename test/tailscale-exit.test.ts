@@ -25,17 +25,29 @@ import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { createSocket, type Socket } from "node:dgram";
 import { createServer, type Server } from "node:http";
-import { networkInterfaces } from "node:os";
+import { constants, networkInterfaces } from "node:os";
 import { createKernel, type KernelHandle, type NetSpec, type TailscaleControlState } from "../js/node.ts";
 import { ip4 } from "../js/core/net.ts";
 import { headscaleAvailable, startHeadscale, startTailscaled, tailscaleAvailable, type Headscale, type Tailscaled } from "./tailscale-fixture.ts";
 
 const HTTP_PORT = 18157, DNS_PORT = 18158;
 const PROBE_NAME = "probe.exit.test", PROBE_ADDR = "192.0.2.77";
-const hostIp = Object.values(networkInterfaces()).flat()
-	.find((a) => a && a.family === "IPv4" && !a.internal && !a.address.startsWith("100.") && !a.address.startsWith("10.0.2."))?.address;
-const skip = !headscaleAvailable() ? "no headscale binary" : !tailscaleAvailable() ? "no tailscale binaries (vendor/toolchain/tailscale)"
-	: !hostIp ? "no non-loopback IPv4 address on this host" : false;
+function exitFixture() {
+	if (!headscaleAvailable()) return { skip: "no headscale binary" };
+	if (!tailscaleAvailable()) return { skip: "no tailscale binaries (vendor/toolchain/tailscale)" };
+	let interfaces;
+	try {
+		interfaces = networkInterfaces();
+	} catch (err) {
+		const { errno, syscall } = err as NodeJS.ErrnoException;
+		if (syscall !== "uv_interface_addresses" || Math.abs(errno ?? 0) !== constants.errno.EPERM) throw err;
+		return { skip: "host does not permit listing network interfaces" };
+	}
+	const hostIp = Object.values(interfaces).flat()
+		.find((a) => a && a.family === "IPv4" && !a.internal && !a.address.startsWith("100.") && !a.address.startsWith("10.0.2."))?.address;
+	return { hostIp, skip: !hostIp && "no non-loopback IPv4 address on this host" };
+}
+const { hostIp, skip } = exitFixture();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Whether this host gets an answer from 1.1.1.1 (the internet checks skip without one). */

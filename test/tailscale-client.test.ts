@@ -9,7 +9,7 @@
 // binaries are absent (vendor/toolchain/headscale, vendor/toolchain/tailscale).
 //
 //   node --test test/tailscale-client.test.ts
-import test, { after, before, describe } from "node:test";
+import test, { after, before, describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { TailscaleClient, type TailscaleStatus } from "../js/core/tailscale/client.ts";
 import { PacketFilter, parseIp4 } from "../js/core/tailscale/filter.ts";
@@ -528,16 +528,18 @@ describe("client without a control server", () => {
 	const asRealControl = (nm: NetMap): NetMap => ({ ...nm, self: { ...nm.self, HomeDERP: 0 } });
 	const three = (): DERPMap => ({ Regions: { "1": region(1), "2": region(2), "3": region(3) } });
 	/** Started (so that it has a state other than idle) against a control URL nothing answers: the netmaps are the test's. */
-	const started = (opts: Omit<ConstructorParameters<typeof TailscaleClient>[0], "hostname">) => {
+	const started = (t: TestContext, opts: Omit<ConstructorParameters<typeof TailscaleClient>[0], "hostname">) => {
 		const c = new TailscaleClient({ hostname: "t", log: () => {}, controlURL: "http://127.0.0.1:18179", derpURL: (n) => `wss://${n.HostName}/derp`, ...opts });
+		// A failed ready() or assertion must not leave the control retry loop running.
+		t.after(() => c.close());
 		c.start();
 		return c;
 	};
 
-	test("a new node probes, reports its home and is running 1.5 s after the report is taken (no netmap echo); the state keeps the region", async () => {
+	test("a new node probes, reports its home and is running 1.5 s after the report is taken (no netmap echo); the state keeps the region", async (t) => {
 		const derps = new FakeDerps();
 		const states: ControlState[] = [];
-		const c = started({ WebSocket: derps.ctor(), onState: (s) => states.push(s) });
+		const c = started(t, { WebSocket: derps.ctor(), onState: (s) => states.push(s) });
 		const t0 = performance.now();
 		c.applyNetMap(asRealControl(netmap([], three())));
 		await c.ready(3000);
@@ -547,36 +549,33 @@ describe("client without a control server", () => {
 		const home = c.status().homeDERP;
 		assert.equal(c.state.homeDERP, home);
 		assert.equal(states.at(-1)?.homeDERP, home, "a state event carries it");
-		await c.close();
 	});
 
-	test("a node that comes back with a saved home region keeps it with no probe", async () => {
+	test("a node that comes back with a saved home region keeps it with no probe", async (t) => {
 		const derps = new FakeDerps();
-		const c = started({ WebSocket: derps.ctor(), state: { ...newControlState(), homeDERP: 2 } });
+		const c = started(t, { WebSocket: derps.ctor(), state: { ...newControlState(), homeDERP: 2 } });
 		c.applyNetMap(asRealControl(netmap([], three())));
 		await c.ready(3000);
 		assert.equal(c.status().homeDERP, 2);
 		assert.deepEqual(derps.sockets.map((s) => s.url), ["wss://derp2.test/derp"], "no other region opened");
-		await c.close();
 	});
 
-	test("a saved home region that does not connect: the others are probed after 4 s", { timeout: 20000 }, async () => {
+	test("a saved home region that does not connect: the others are probed after 4 s", { timeout: 20000 }, async (t) => {
 		const derps = new FakeDerps();
 		derps.silent.add("derp2.test");
 		const logs: string[] = [];
-		const c = started({ log: (m) => logs.push(m), WebSocket: derps.ctor(), state: { ...newControlState(), homeDERP: 2 } });
+		const c = started(t, { log: (m) => logs.push(m), WebSocket: derps.ctor(), state: { ...newControlState(), homeDERP: 2 } });
 		c.applyNetMap(asRealControl(netmap([], three())));
 		await c.ready(10000);
 		assert.notEqual(c.status().homeDERP, 2);
 		assert.ok(logs.some((l) => /previous home DERP region 2 does not connect/.test(l)), logs.join("\n"));
 		assert.ok(!c.status().derp.some((r) => r.region === 2), "its connection closed");
 		assert.equal(c.state.homeDERP, c.status().homeDERP);
-		await c.close();
 	});
 
-	test("the home region's loss shows as the error until it is connected again", async () => {
+	test("the home region's loss shows as the error until it is connected again", async (t) => {
 		const derps = new FakeDerps();
-		const c = started({ WebSocket: derps.ctor(), state: { ...newControlState(), homeDERP: 1 } });
+		const c = started(t, { WebSocket: derps.ctor(), state: { ...newControlState(), homeDERP: 1 } });
 		c.applyNetMap(asRealControl(netmap([], three())));
 		await c.ready(3000);
 		const ws = derps.sockets[0]!;
@@ -585,7 +584,6 @@ describe("client without a control server", () => {
 		await waitFor(() => /derp 1: websocket closed \(1006\)/.test(c.status().error ?? ""), "the error");
 		await waitFor(() => derps.sockets.length === 2 && c.status().state === "running", "reconnected", 5000);
 		assert.doesNotMatch(c.status().error ?? "", /derp/, "(the unreachable control URL's error may stay)");
-		await c.close();
 	});
 
 	test("control's health messages show in the status", async () => {
@@ -597,18 +595,18 @@ describe("client without a control server", () => {
 		await c.close();
 	});
 
-	test("on Node the connect attempt per address is at least 2.5 s (a far DERP region over IPv4 where IPv6 is unreachable)", async () => {
+	test("on Node the connect attempt per address is at least 2.5 s (a far DERP region over IPv4 where IPv6 is unreachable)", async (t) => {
 		const net = await import("node:net");
 		const was = net.getDefaultAutoSelectFamilyAttemptTimeout();
+		t.after(() => net.setDefaultAutoSelectFamilyAttemptTimeout(was));
 		net.setDefaultAutoSelectFamilyAttemptTimeout(250);
 		const c = new TailscaleClient({ hostname: "t", log: () => {} });
+		t.after(() => c.close());
 		assert.equal(net.getDefaultAutoSelectFamilyAttemptTimeout(), 2500);
 		net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
 		const d = new TailscaleClient({ hostname: "t", log: () => {} });
+		t.after(() => d.close());
 		assert.equal(net.getDefaultAutoSelectFamilyAttemptTimeout(), 5000, "never lowered");
-		net.setDefaultAutoSelectFamilyAttemptTimeout(was);
-		await c.close();
-		await d.close();
 	});
 });
 
