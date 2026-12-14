@@ -29,7 +29,6 @@ import { createJitHost } from "./kwemu-jit-host.mjs";
 const prefix = resolve(process.argv[2] ?? "zig-out");
 const guestDir = join(prefix, "guest", "a64");
 const dec = new TextDecoder();
-const env = { HOME: "/", PATH: "/bin", TERM: "dumb" }; // what the harness passes
 
 // guest, args, expected exit status
 const cases = [
@@ -70,7 +69,11 @@ if (!haveQemu && (process.env.QEMU_AARCH64 !== undefined || probe.error?.code !=
   throw probe.error ?? new Error(`${qemu} --version failed: ${probe.stderr}`);
 
 function runQemu(elf, args) {
-  const p = spawnSync(qemu, [elf, ...args], { encoding: "utf8", env });
+  // Look up QEMU on the same host PATH as the probe. Only the guest
+  // gets PATH=/bin, matching the environment supplied by the harness.
+  const env = { HOME: "/", PATH: process.env.PATH, TERM: "dumb" };
+  const p = spawnSync(qemu, ["-E", "PATH=/bin", elf, ...args], { encoding: "utf8", env });
+  if (p.error) throw p.error;
   return { status: p.status, out: p.stdout, err: p.stderr };
 }
 
