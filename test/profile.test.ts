@@ -168,13 +168,22 @@ test("profile: samples name the file and offset, roll up across processes; anony
 
 test("profile on 2 CPUs (SMP kernel, worker): time and instruction samples, awk dominant, tiers named", { skip: !hasSmp && "the bundle has no SMP kernel (kernel/build.sh smp)" }, async (t) => {
 	const { vm } = await boot(t, { worker: true, cpus: 2, profile: { hz: 1000, insns: 1000000 } });
-	assert.equal((await vm.exec("awk", BUSY)).stdout, BUSY_OUT);
-	const p = (await vm.profile())!;
+	// A fixed instruction count doesn't imply a fixed number of timer
+	// samples. Keep the same VM and cumulative profile, extending the work
+	// on fast hosts or coarse timers. A stalled sampler still has to fail.
+	const run = async () => {
+		const result = await vm.exec("awk", BUSY);
+		assert.equal(result.exitCode, 0, result.stderr);
+		assert.equal(result.stdout, BUSY_OUT);
+		return (await vm.profile())!;
+	};
+	let p = await run();
 	assert.equal(p.timeSampling, true);
 	assert.equal(p.cpus, 2);
+	assert.ok(p.totals.insns > 500, `${p.totals.insns} instruction samples in one run`);
+	for (let i = 1; i < 8 && (p.totals.user <= 500 || p.totals.ticks <= 1000); i++) p = await run();
 	assert.ok(p.totals.ticks > 1000, `${p.totals.ticks} ticks`);
 	assert.ok(p.totals.user > 500, `${p.totals.user} user samples`);
-	assert.ok(p.totals.insns > 500, `${p.totals.insns} instruction samples`);
 	const top = p.comms[0]!;
 	assert.equal(top.comm, "awk", JSON.stringify(p.comms.slice(0, 4)));
 	assert.ok(top.user > p.totals.user * 0.6);

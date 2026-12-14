@@ -53,8 +53,11 @@ test("the SIMD module loads and its exports agree with plain loops", () => {
 
 const zig = process.env.ZIG ?? "zig";
 const zigVersion = spawnSync(zig, ["version"], { encoding: "utf8" });
+if (zigVersion.status !== 0 && (process.env.ZIG !== undefined || (zigVersion.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT"))
+	throw zigVersion.error ?? new Error(`${zig} version failed: ${zigVersion.stderr}`);
 const noZig = zigVersion.status !== 0 ? `no ${zig} on PATH` :
 	!zigVersion.stdout.startsWith("0.16.") ? `zig ${zigVersion.stdout.trim()}, not 0.16` : false;
+if (process.env.ZIG !== undefined && noZig) throw new Error(noZig);
 
 test("the embedded module is what the build command in simd.ts makes of simd.zig", { skip: noZig }, () => {
 	const source = readFileSync(path.join(root, "js/core/simd.ts"), "utf8").replaceAll("\r\n", "\n");

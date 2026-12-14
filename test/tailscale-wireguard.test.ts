@@ -534,7 +534,7 @@ function goHelper(t: TestContext): string | null {
 	assert.equal(version.status, 0, version.stderr);
 	const dir = mkdtempSync(join(tmpdir(), "unkernel-wg-go-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
-	const bin = join(dir, "wghelper");
+	const bin = join(dir, process.platform === "win32" ? "wghelper.exe" : "wghelper");
 	writeFileSync(join(dir, "go.mod"), GO_MOD);
 	writeFileSync(join(dir, "main.go"), GO_MAIN);
 	const env = { ...process.env, GOFLAGS: "-mod=mod" };

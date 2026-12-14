@@ -64,7 +64,10 @@ for (const name of ["kwemu.o", "kwemu-jit.o"]) {
 
 // ---- runners ------------------------------------------------------------------
 const qemu = process.env.QEMU_AARCH64 ?? "qemu-aarch64";
-const haveQemu = spawnSync(qemu, ["--version"], { encoding: "utf8" }).status === 0;
+const probe = spawnSync(qemu, ["--version"], { encoding: "utf8" });
+const haveQemu = probe.status === 0;
+if (!haveQemu && (process.env.QEMU_AARCH64 !== undefined || probe.error?.code !== "ENOENT"))
+  throw probe.error ?? new Error(`${qemu} --version failed: ${probe.stderr}`);
 
 function runQemu(elf, args) {
   const p = spawnSync(qemu, [elf, ...args], { encoding: "utf8", env });
@@ -89,12 +92,12 @@ const jitModule = await WebAssembly.compile(await readFile(jitPath));
 let jit32Module = null, jit32Note = "";
 {
   const wasmOpt = process.env.WASM_OPT ?? fileURLToPath(new URL("../vendor/toolchain/binaryen/bin/wasm-opt", import.meta.url));
-  if (!existsSync(wasmOpt)) jit32Note = `skipped a64 wasm32+jit: ${wasmOpt} not found (set WASM_OPT)`;
+  if (!existsSync(wasmOpt) && process.env.WASM_OPT === undefined) jit32Note = `skipped a64 wasm32+jit: ${wasmOpt} not found (set WASM_OPT)`;
   else {
     const dir = await mkdtemp(join(tmpdir(), "kwemu-a64-jit32-"));
     const out = join(dir, "kwemu-harness-jit32.wasm");
     const p = spawnSync(wasmOpt, ["-g", "--enable-memory64", "--enable-bulk-memory", "--enable-sign-ext", "--enable-nontrapping-float-to-int", "--enable-mutable-globals", "--enable-threads", "--memory64-lowering", "--table64-lowering", jitPath, "-o", out], { encoding: "utf8" });
-    if (p.status !== 0) jit32Note = `FAIL a64 wasm-opt lowering: ${p.stderr}`;
+    if (p.status !== 0) jit32Note = `FAIL a64 wasm-opt lowering: ${p.error?.message ?? p.stderr}`;
     else jit32Module = await WebAssembly.compile(await readFile(out));
     await rm(dir, { recursive: true, force: true });
   }

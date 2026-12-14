@@ -17,10 +17,11 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createKernel, decodeSnapshot, encodeSnapshot, type KernelHandle, type NetSpec, type TailscaleControlState, type TailscaleEvent } from "../js/node.ts";
 import { TAILSCALE_DIR, headscaleAvailable, startHeadscale, startTailscaled, tailscaleAvailable, type Headscale, type Tailscaled } from "./tailscale-fixture.ts";
 
+const kernel = process.env.UNKERNEL_TEST_KERNEL ? resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 const HTTP_PORT = 18127;
 const BIG = 8 << 20;
 const skip = !headscaleAvailable() ? "no headscale binary" : !tailscaleAvailable() ? "no tailscale binaries (vendor/toolchain/tailscale)" : false;
@@ -113,7 +114,7 @@ describe("guest on a tailnet", { skip, concurrency: 1 }, () => {
 			};
 
 			before(async () => {
-				vm = await createKernel({ worker, log: (m) => logs.push(m), net: spec(), onTailscale } as Parameters<typeof createKernel>[0] & { worker: boolean });
+				vm = await createKernel({ kernel, worker, log: (m) => logs.push(m), net: spec(), onTailscale } as Parameters<typeof createKernel>[0] & { worker: boolean });
 				await vm.tailscale!.ready(30000);
 				guestIp = vm.tailscale!.addresses[0]!;
 				watchSyns();
@@ -256,7 +257,7 @@ describe("guest on a tailnet", { skip, concurrency: 1 }, () => {
 					await vm.exited;
 					assert.equal(vm.tailscale!.status().state, "stopped", "closed with the kernel");
 					const restored = decodeSnapshot(encodeSnapshot(snap));
-					vm = await createKernel({ worker, log: (m) => logs.push(m), net: spec(), onTailscale, restore: restored } as Parameters<typeof createKernel>[0] & { worker: boolean });
+					vm = await createKernel({ kernel, worker, log: (m) => logs.push(m), net: spec(), onTailscale, restore: restored } as Parameters<typeof createKernel>[0] & { worker: boolean });
 					await vm.tailscale!.ready(30000);
 					assert.equal(vm.tailscale!.addresses[0], guestIp, "the same node");
 					watchSyns();
@@ -284,7 +285,7 @@ describe("guest on a tailnet", { skip, concurrency: 1 }, () => {
 			const hostname = fallback === "vsock: false" ? "guest-nv" : "guest-rw";
 			let text = "";
 			const vm = await createKernel({
-				log: () => {}, onOutput: (b) => (text += new TextDecoder().decode(b)),
+				kernel, log: () => {}, onOutput: (b) => (text += new TextDecoder().decode(b)),
 				...(fallback === "vsock: false" ? { vsock: false } : {}),
 				net: { kind: "net", backend: { kind: "direct" }, tailscale: { controlURL: hs.url, authKey, hostname, ...(fallback === "guestAddress: false" ? { guestAddress: false } : {}) } },
 			});
@@ -347,17 +348,17 @@ function tailscaleNc(tsd: Tailscaled, ip: string, port: number, input: string): 
 test("a boot that fails after the node started still closes the node", async () => {
 	const states: string[] = [];
 	await assert.rejects(createKernel({
-		log: () => {},
+		kernel, log: () => {},
 		memoryMiB: 1 << 20, memoryFallbackMiB: [], // more memory than any host gives: the boot fails
 		net: { kind: "net", backend: { kind: "direct" }, tailscale: { controlURL: "http://127.0.0.1:18139", authKey: "unused", hostname: "never" } },
 		onTailscale: (e) => { if (e.type === "status") states.push(e.status.state); },
-	}));
+	}), { name: "BootError", stage: "memory" });
 	for (let i = 0; i < 100 && !states.includes("stopped"); i++) await sleep(20);
 	assert.ok(states.includes("stopped"), states.join());
 	// A network spec whose backend this platform lacks fails after the node started.
 	const states2: string[] = [];
 	await assert.rejects(createKernel({
-		log: () => {},
+		kernel, log: () => {},
 		net: { kind: "net", backend: { kind: "nope" } as never, tailscale: { controlURL: "http://127.0.0.1:18139", authKey: "unused", hostname: "never" } },
 		onTailscale: (e) => { if (e.type === "status") states2.push(e.status.state); },
 	}), /not available/);

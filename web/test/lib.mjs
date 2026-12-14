@@ -161,7 +161,7 @@ async function attachTarget(target, name, { shots } = {}) {
 		name, ws, send, evaluate, exceptions, consoleLines, on: (fn) => listeners.push(fn),
 		async emulate(m, { touch = false, ua } = {}) {
 			await send("Emulation.setDeviceMetricsOverride", m);
-			await send("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: touch ? 5 : 0 });
+			await send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
 			if (touch) await send("Emulation.setEmitTouchEventsForMouse", { enabled: true, configuration: "mobile" });
 			if (ua) await send("Emulation.setUserAgentOverride", { userAgent: ua });
 		},

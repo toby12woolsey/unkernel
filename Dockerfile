@@ -20,7 +20,7 @@ RUN cp baseline.inc decompressor.inc \
  && ./patched patched >> erofs-results.txt \
  && cat erofs-results.txt
 
-FROM node:26.14.0-bookworm-slim AS build
+FROM node:26.14.0-bookworm-slim AS toolchain
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git patch python3 xz-utils zstd \
@@ -40,6 +40,27 @@ RUN set -eux; \
 ENV PATH="/opt/zig:$PATH"
 
 WORKDIR /src
+
+# Keep the CPU checks independent of the web and distro layers, so a
+# page-only change reuses the previous run. QEMU supplies the reference.
+FROM toolchain AS cpu-checks
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends qemu-user llvm-14 \
+ && rm -rf /var/lib/apt/lists/*
+ENV PATH="/usr/lib/llvm-14/bin:$PATH"
+COPY build.zig build.zig.zon ./
+COPY src/ ./src/
+COPY include/ ./include/
+COPY test/guest/a64/ ./test/guest/a64/
+COPY test/guest/kbench.c ./test/guest/
+COPY test/a64-test.mjs test/a64-simd-fuzz.mjs test/kwemu-unit-wasm.mjs test/kwemu-jit-host.mjs ./test/
+RUN qemu-aarch64 --version && llvm-mc --version >/dev/null \
+ && zig build test -j2 --summary all \
+ && node test/a64-simd-fuzz.mjs 1000 \
+ && node test/a64-simd-fuzz.mjs --fp 1000 \
+ && echo 'A64 and SIMD checks passed' > /tmp/cpu-results.txt
+
+FROM toolchain AS build
 COPY . .
 RUN npm install --global pnpm@12.14.0 \
  && pnpm install --frozen-lockfile
@@ -85,6 +106,7 @@ RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
       test/tailscale-crypto.test.ts test/tailscale-noise.test.ts test/tailscale-wireguard.test.ts \
  && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty \
  && UNKERNEL_TEST_CONCURRENCY=2 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
+RUN node --test --test-concurrency=1 test/profile.test.ts test/serial.test.ts test/usb.test.ts test/bluetooth.test.ts
 RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium \
  && rm -rf /var/lib/apt/lists/*
@@ -100,6 +122,7 @@ ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 COPY --from=build /src/web/.output/ ./
 COPY --from=erofs-verification /proof/erofs-results.txt /tmp/erofs-results.txt
 COPY --from=checks /tmp/recheck-results.txt /tmp/recheck-results.txt
+COPY --from=cpu-checks /tmp/cpu-results.txt /tmp/cpu-results.txt
 COPY --from=erofs-kbuild /tmp/kbuild-results.txt /tmp/kbuild-results.txt
 USER node
 EXPOSE 3000
