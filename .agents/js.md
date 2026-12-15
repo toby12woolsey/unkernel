@@ -102,10 +102,17 @@ parts that are easy to get wrong.
 - `stop()` parks the kernel at its next suspension point (kernel.md,
   Tasks). The guest gets no shutdown, so prefer typing `poweroff`.
 - `sync()` (`Kernel.requestSync()`) raises IRQ 4 and resolves true once
-  every persistent disk has completed a flush issued after the call, or
-  false after the timeout (3 s by default). It then clears the bit itself,
-  because a kernel without IRQ 4 never does. Host file systems need no
-  sync: each guest write(2) reaches the handler before it returns.
+  the kernel has ended a sync that began after the call (it reports each
+  sync's start and end: `wasm_sync_begin`, `wasm_sync_end`) and the newest
+  flush of every persistent disk has succeeded. The sync flushes the disk
+  of every writable file system itself; the host starts no I/O. A device
+  flush alone does not say the sync has written back: the guest also
+  flushes for other reasons, before the sync's writeback. A kernel without
+  those imports gets the older wait, for a flush of every persistent disk
+  issued after the call. False after the timeout (3 s by default); it then
+  clears the bit itself, because a kernel without IRQ 4 never does. Host
+  file systems need no sync: each guest write(2) reaches the handler
+  before it returns.
 - Snapshots (`js/core/snapshot.ts`; kernel/parking.md), inline and in
   worker mode (Worker mode below). `KernelInstance.snapshot({ stop })`
   (`Kernel.snapshot()`) raises IRQ 8 and, when the kernel calls `wasm_snapshot_point` at its consistent
@@ -149,7 +156,8 @@ parts that are easy to get wrong.
   `hold(snapshot, signal)` (with `commit`) replaces the stop after a
   successful commit: the kernel stays at its consistent point, with no
   timeout, until the value it returns settles: "continue" goes on as after
-  a snapshot without `stop` (the stored snapshot is stale from then on),
+  a snapshot without `stop` (the stored snapshot is stale from then on,
+  unless `forkDisks` kept its disks' overlays),
   "stop", anything else or a rejection stops there; snapshot() resolves
   with the snapshot once the hold ends, also when the kernel ends meanwhile
   (`signal` aborts; the snapshot is good). While it waits the guest runs
@@ -219,7 +227,16 @@ parts that are easy to get wrong.
   worker mode (continued: the same tasks and sessions, input queued
   meanwhile, clocks as above, the disk written after; held then stopped,
   and held while the kernel ended, each restored in a new kernel).
-- Disks in snapshots (core/block.ts, data-disk.md): disks are not copied.
+- Disks in snapshots (core/block.ts, data-disk.md): `forkDisks` freezes
+  the changed blocks of writable in-memory CowDisks at the snapshot point:
+  the snapshot gets a copy of the block map, not of the blocks, and every
+  buffer in it is shared (`SHARED`), so the next write to its block, in
+  the disk or a fork, copies that block (`#put`). Posting the snapshot and
+  `encodeSnapshot()` copy the blocks. Restore checks the base and every
+  overlay first (`checkSnapshotOverlay()`), then loads each into the
+  CowDisk the caller gave (`loadSnapshotOverlay()`, in place: the caller's
+  object and options stay in use, its earlier writes are dropped), sharing
+  the blocks the same way. By default, disk contents stay in their original backends.
   `BlockDevice.snapshotState()` gives a disk's identity, write generation
   and (files) a stamp; `snapshotSeal()`, called at the consistent point,
   makes the content durable and starts a new generation at the next
@@ -240,8 +257,8 @@ parts that are easy to get wrong.
   by the first snapshot that includes the image, then rewritten and
   synced before the first write of each generation); the image's size and
   mtime are the stamp. A CowDisk without a store can be in a snapshot only
-  while unwritten and over a base with an identity (FileBase: path, size,
-  mtime; HttpBase: URL, size, ETag). A disk without these methods (a
+  over a base with an identity (FileBase: path, size, mtime; HttpBase: URL,
+  size, ETag) and while unwritten unless `forkDisks` is set. A disk without these methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
   content (`DistroDisk`), with the underlying disk's stamp, or the
@@ -348,7 +365,8 @@ parts that are easy to get wrong.
   given fails the restore, naming the path; there is no empty read-only
   stand-in.
 - Any host that instantiates the kernel itself must provide the three
-  `unkernel.kw_host_jit_*` imports (caps returning 0 is enough), and the
+  `unkernel.kw_host_jit_*` imports (caps returning 0 is enough),
+  `wasm_sync_begin` and `wasm_sync_end` (called only after IRQ 4), and the
   display, input, sound, camera, vsock, shm, virtio and serial imports (kernel/devices.md;
   `_init` returning -1 is enough, `wasm_driver_virtio_init` 0, as `test/wasi-node.ts` does, which also answers
   `wasm_driver_vsock_keep` with 0). `Kernel.imports()`
@@ -2118,12 +2136,11 @@ parts that are easy to get wrong.
 ## Disks (`js/core/block.ts`)
 
 - `BlockHost` serves kwblk. Backends: `FileDisk` (`js/node/disk.ts`,
-  `readSync`/`writeSync` straight into kernel memory, synchronous guest
-  flushes, asynchronous snapshot saves, no discard), `OpfsDisk`
-  (`js/core/opfs-disk.ts` over a small directory interface, `OpfsDiskDir`;
-  OPFS in `js/web/opfs.ts`, a
-  dedicated worker only: synchronous handles), a disk in 8 MiB extent files
-  with a two-slot header, no write cache, flush = `flush()` of each extent
+  synchronous reads/writes straight into kernel memory, vectored for
+  fragmented requests, synchronous guest flushes, asynchronous snapshot saves, no discard), `OpfsDisk`
+  (`js/core/opfs-disk.ts` over `OpfsDiskDir`; OPFS in `js/web/opfs.ts`, a
+  dedicated worker only: synchronous access handles), a disk in 8 MiB extent
+  files with a two-slot header, no write cache, flush = `flush()` of each extent
   written since the last, discard deletes a whole extent; data-disk.md,
   Persistence in the browser, has its layout and rules;
   `test/opfs-disk.test.ts` tests it over an in-memory directory, `HttpBase` (read-only HTTP Range base in

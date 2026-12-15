@@ -57,8 +57,8 @@ export interface CreateKernelOptions {
 	 * same kernel build; initrd, cmdline and memoryMiB are ignored. In
 	 * worker mode the memory is copied to the worker (see
 	 * WorkerOption.transferRestore). `disks` must be the snapshot's disks,
-	 * unchanged since it was taken (same identity and write generation); otherwise createKernel
-	 * rejects, naming the disk, and the caller can boot normally instead.
+	 * unchanged since it was taken, or CowDisks over the same base images if
+	 * their overlays were captured with forkDisks. createKernel rejects a disk mismatch.
 	 * The devices must be the snapshot's too: display, sound, soundIn, camera, vsock, shm
 	 * and network each given, or not, as when it was taken (a network with
 	 * the same MAC), or createKernel rejects. vsock sessions (spawn(),
@@ -1053,20 +1053,30 @@ export class KernelInstance implements KernelHandle {
 
 	/**
 	 * Ask the guest to write back all file systems and flush its disks (the
-	 * sync IRQ), e.g. before a page goes away. Resolves true once every
-	 * persistent disk (FileDisk, a CowDisk saved in IndexedDB) has completed
-	 * a flush issued after the call, false after `timeout` ms (default 3000).
-	 * True at once without persistent disks.
+	 * sync IRQ), e.g. before a page goes away. Resolves true once the guest
+	 * has ended a sync that began after the call and the newest flush of
+	 * every persistent disk (FileDisk, a CowDisk saved in IndexedDB) has
+	 * succeeded (Kernel.requestSync()), false after `timeout` ms (default
+	 * 3000). True at once without persistent disks. For older kernels with
+	 * the standard guest service, also wait for the base's sync command.
+	 * With raw or disabled vsock those kernels can only confirm a flush.
 	 */
 	sync(opts: { timeout?: number } = {}): Promise<boolean> {
-		return this.kernel.requestSync(opts);
+		// The release kernel lacks wasm_sync_end. A journal commit can flush a
+		// disk before the requested writeback. Ask the bundled BusyBox for an
+		// independent sync completion, using the same timeout and abort signal.
+		const host = this.#vsock;
+		return this.kernel.requestSync(opts, host && (async (signal) => {
+			const result = await execOn(host, "/run/kw-lower/bin/busybox", ["sync"], { signal, timeout: opts.timeout });
+			return result.exitCode === 0;
+		}));
 	}
 
 	/**
 	 * Save the machine (Kernel.snapshot()); resume it with createKernel({
-	 * restore }). Disks are not copied: the snapshot stays restorable only
-	 * while they are unchanged. Without `stop` the guest keeps running, and
-	 * its next disk write ends that; `stop: true` stops the kernel right
+	 * restore }). By default the snapshot stays restorable while the disks
+	 * are unchanged. With `forkDisks`, each restore loads the overlays into
+	 * the CowDisks it is given, over the same base. `stop: true` stops the kernel right
 	 * after the copy (no clean shutdown), the usual way to suspend a machine
 	 * with disks. The devices' host state is saved (display, input, sound,
 	 * shm exports, the network's MAC); vsock sessions and TCP connections
@@ -1429,7 +1439,7 @@ export async function bootLocalKernel(
 		}
 	}
 
-	const booting = kernel.boot();
+	const booting = kernel.boot(signal);
 	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
 	let onAbort: (() => void) | undefined;
 	const aborted = signal && new Promise<void>((resolve) => {

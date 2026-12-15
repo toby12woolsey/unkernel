@@ -68,19 +68,35 @@ RUN qemu-aarch64 --version && llvm-mc --version >/dev/null \
  && node test/a64-simd-fuzz.mjs --fp 1000 \
  && echo 'A64 and SIMD checks passed' > /tmp/cpu-results.txt
 
+# kwtty reports the size of replayed output on reattach. Build the
+# matching guest tools without changing either verified release kernel.
+FROM toolchain AS guest-base
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils \
+ && rm -rf /var/lib/apt/lists/*
+COPY kernel/tools/ ./kernel/tools/
+COPY guest/ ./guest/
+COPY gl/bridge/ ./gl/bridge/
+COPY vk/ ./vk/
+COPY va/ ./va/
+COPY test/vk/guest/ ./test/vk/guest/
+RUN KW_RELEASE=1 guest/base/build.sh
+
 FROM toolchain AS build
 COPY . .
 RUN npm install --global pnpm@12.14.0 \
  && pnpm install --frozen-lockfile
 
-# Reuse verified release assets and build the new guest from this checkout.
+# Reuse the verified kernel pair with this checkout's guest and Ubuntu image.
+COPY --from=guest-base /src/vendor/build/initramfs/base.cpio /tmp/base.cpio
 ARG KW_BUNDLE_URL=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6/unkernel.wasm
 ARG KW_BUNDLE_SHA256=462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b
 RUN set -eu; \
     release=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6; \
     fetch() { curl -fsSL --retry 3 "$1" -o "$2"; printf '%s  %s\n' "$3" "$2" | sha256sum -c -; }; \
     mkdir -p vendor/build/bundle vendor/build/distro vendor/build/gl-wasm vendor/build/vk; \
-    fetch "$KW_BUNDLE_URL" vendor/build/bundle/unkernel.wasm "$KW_BUNDLE_SHA256"; \
+    fetch "$KW_BUNDLE_URL" /tmp/release.wasm "$KW_BUNDLE_SHA256"; \
+    node .erofs-verification/rebundle.mjs /tmp/release.wasm /tmp/base.cpio vendor/build/bundle/unkernel.wasm; \
     fetch "$release/alpine.erofs" vendor/build/distro/alpine.erofs 562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc; \
     fetch "$release/debian.erofs" vendor/build/distro/debian.erofs 15c80aff5089bf6cbcd82964bcecafa1bea5086aa526170bcbd4974b947cdf78; \
     fetch "$release/distros.json" /tmp/released-distros.json dfc6d8fa14157817715307b45925764fd30ccd0a7bacc7ececda778d1adf2d01; \
@@ -120,7 +136,7 @@ RUN node --test --test-concurrency=1 test/profile.test.ts test/serial.test.ts te
 RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium \
  && rm -rf /var/lib/apt/lists/*
-RUN KW_DEFAULT_DISTRO=ubuntu node web/test/headless.mjs --only desktop,nojspi,fetch404,modfail,lowmem \
+RUN KW_DEFAULT_DISTRO=ubuntu node web/test/headless.mjs --only desktop,nojspi,fetch404,modfail,lowmem,term-find,term-resize,term-resume \
  && node web/test/net.mjs --only nonet \
  && node web/test/data.mjs --mb 1 \
  && node .erofs-verification/browser.mjs \

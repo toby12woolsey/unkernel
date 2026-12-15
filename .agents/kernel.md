@@ -132,8 +132,9 @@ a patch re-export.
   `kw_host_jit_free`, asks `kw_host_jit_caps` again and drops all decoded
   code.
 - `KW_CPU_SIZE` is 9 MiB, reserved statically (`kw_cpu_storage`), so it
-  comes out of guest RAM; about 28 KiB of it is spare with the JIT
-  (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
+  comes out of guest RAM; about 9 KiB of it is spare with the JIT, whose
+  emission state (8 KiB, jitcore.zig `EmitArea`) lives there rather than
+  on the 16 KiB kernel stack (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
   time through translate-c.
 - kwemu has no allocator and no globals: all state is in `struct kw_cpu`
   and `struct kw_regs`, which the kernel owns. The atomics build (SMP
@@ -284,6 +285,7 @@ kernel registers nothing for it; any other throws when called (a trap).
   the kernel image or the bounce buffer.
 
 **`unkernel`**: `wasm_switch_to`, `wasm_snapshot_point` (parking.md),
+`wasm_sync_begin` and `wasm_sync_end` (the sync IRQ's work item; devices.md),
 `wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start` (also from a
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
