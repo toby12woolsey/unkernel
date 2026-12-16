@@ -895,7 +895,10 @@ export class OpfsDisk implements BlockDevice {
 				if (this.#storageLost) throw this.#storageLost;
 				if (!this.#dirty.size) submit(this.#ensureLock());
 				for (const x of [...this.#dirty]) {
-					submit(this.#serial(x, () => this.#useExtent(x, false, (f) => this.#flushExtent(x, f), undefined, true)));
+					// A whole-extent discard or an eviction queued ahead on x can leave it clean.
+					submit(this.#serial(x, () => this.#dirty.has(x)
+						? this.#useExtent(x, false, (f) => this.#flushExtent(x, f), undefined, true)
+						: this.#ensureLock()));
 				}
 			}, true);
 			if (flushed) return flushed.then(() => this.flushes.done(seq));

@@ -44,6 +44,9 @@ class FakeDir implements OpfsDiskDir {
 	quota = Infinity;
 	failFlush = false;
 	failRemove = false;
+	/** Hold removals until releaseRemoves(), as a slow removeEntry(). */
+	holdRemoves = false;
+	removes: Array<() => void> = [];
 	beforeRead?: (buf: Uint8Array, at: number) => void;
 	writeSize?: (name: string, length: number) => number;
 
@@ -111,6 +114,7 @@ class FakeDir implements OpfsDiskDir {
 	}
 
 	async remove(name: string): Promise<void> {
+		if (this.holdRemoves) await new Promise<void>((r) => this.removes.push(r));
 		if (this.failRemove) throw named("InvalidStateError", "Directory handle is invalid");
 		const f = this.files.get(name);
 		if (f?.open) throw new DiskInUseError(`${name}: open`);
@@ -124,6 +128,7 @@ class FakeDir implements OpfsDiskDir {
 	}
 
 	release(): void { this.pending.shift()!(); }
+	releaseRemoves(): void { for (const r of this.removes.splice(0)) r(); }
 	releaseAll(): void { while (this.pending.length) this.release(); }
 	invalidate(...names: string[]): void { for (const name of names) this.handles.get(name)?.close(); }
 
@@ -611,6 +616,29 @@ test("a failed whole-extent discard leaves previous writes pending for the next 
 	await assert.rejects(async () => d.discard(0, E), /Directory handle is invalid/);
 	await d.flush();
 	assert.deepEqual(dir.files.get("e0")!.durable, fill(1));
+	d.close();
+});
+
+test("a flush that waited for another request succeeds when a whole-extent discard removes a dirty extent meanwhile", async () => {
+	const errors: unknown[] = [];
+	const { dir, d } = await fresh(64 * MiB, { onError: (e) => errors.push(e) });
+	await d.write(0, [fill(1)]);
+	dir.holdOpens = true;
+	const write = d.write(E, [fill(2)]); // waits for its extent's file
+	const flush = d.flush(); // waits for that write
+	dir.holdRemoves = true;
+	const discard = d.discard(0, E); // extent 0 is dirty; its file removal is slow
+	await tick();
+	assert.equal(dir.removes.length, 1, "the discard is removing extent 0");
+	dir.holdOpens = false;
+	dir.releaseAll();
+	await write;
+	await tick(); // the flush runs now, while extent 0 is being removed
+	dir.releaseRemoves();
+	await Promise.all([discard, flush]);
+	assert.deepEqual(errors, []);
+	assert.deepEqual(dir.extents(), [1]);
+	assert.deepEqual(dir.files.get("e1")!.durable, fill(2));
 	d.close();
 });
 
