@@ -17,7 +17,7 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, PtyError, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type PtyErrorCode, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
@@ -748,6 +748,13 @@ function isBackend(n: NetDevice | NetBackend): n is NetBackend {
 	return typeof (n as NetBackend).connect === "function" && typeof (n as NetDevice).send !== "function";
 }
 
+/**
+ * sync()'s guest confirmation could not be asked: no service answered, it
+ * refused (no such program), the connection ended before EXIT, or it speaks
+ * another protocol.
+ */
+const GUEST_UNASKED: ReadonlySet<PtyErrorCode> = new Set(["ETIMEDOUT", "EREMOTE", "ECONNRESET", "EPROTO"]);
+
 /** A booted kernel: its console, its exit, and the low-level Kernel. */
 export class KernelInstance implements KernelHandle {
 	/** The low-level runtime object (imports, memory, IRQ bits). */
@@ -1059,16 +1066,25 @@ export class KernelInstance implements KernelHandle {
 	 * succeeded (Kernel.requestSync()), false after `timeout` ms (default
 	 * 3000). True at once without persistent disks. For older kernels with
 	 * the standard guest service, also wait for the base's sync command.
-	 * With raw or disabled vsock those kernels can only confirm a flush.
+	 * With raw or disabled vsock, or a guest whose service does not answer
+	 * within half the timeout, those kernels can only confirm a flush.
 	 */
 	sync(opts: { timeout?: number } = {}): Promise<boolean> {
 		// The release kernel lacks wasm_sync_end. A journal commit can flush a
 		// disk before the requested writeback. Ask the bundled BusyBox for an
-		// independent sync completion, using the same timeout and abort signal.
+		// independent sync completion, under the same abort signal. A guest
+		// that cannot be asked (no service, as with a custom init, or no such
+		// program) is no failed sync: it leaves the flush to confirm it.
 		const host = this.#vsock;
+		const timeout = Math.ceil((opts.timeout ?? 3000) / 2); // half of requestSync()'s
 		return this.kernel.requestSync(opts, host && (async (signal) => {
-			const result = await execOn(host, "/run/kw-lower/bin/busybox", ["sync"], { signal, timeout: opts.timeout });
-			return result.exitCode === 0;
+			try {
+				const result = await execOn(host, "/run/kw-lower/bin/busybox", ["sync"], { signal, timeout });
+				return result.exitCode === 0;
+			} catch (e) {
+				if (e instanceof PtyError && GUEST_UNASKED.has(e.code)) return undefined;
+				throw e;
+			}
 		}));
 	}
 

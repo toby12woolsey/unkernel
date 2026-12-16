@@ -1168,6 +1168,45 @@ console.log(stdout.trim());
 		}
 	});
 
+	// A kernel without wasm_sync_end has sync() ask the guest's exec service for a sync of its own. Without that
+	// service (a custom init, or it stopped) a later disk flush confirms it instead of a false answer.
+	test("data disk: sync() confirms what the guest wrote when its exec service is gone", async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const module = await WebAssembly.compile(readFileSync(kernelFile));
+		const tpl = bundledBoot(module).datadisk;
+		assert.ok(tpl, "the bundle carries the data disk template (kernel/build.sh datadisk)");
+		const file = path.join(dir, "data.img");
+		await createImageFromKwsparse(file, tpl);
+		let disk = new FileDisk(file);
+		let vm = await boot(t, { kernel: module, disks: [disk], log: () => {} });
+		let { s, waitFor } = screen(vm);
+		await waitFor(PROMPT);
+		let at = s.text.length;
+		vm.write("echo 360000 > /proc/sys/vm/dirty_expire_centisecs; echo 360000 > /proc/sys/vm/dirty_writeback_centisecs; " +
+			"mount -o remount,commit=600 /data && echo kept-$((6*7)) > /data/kept.txt && echo written\n");
+		await waitFor(/^written/m, at);
+		at = s.text.length;
+		// init respawns the service, which then cannot start.
+		vm.write("mv /usr/bin/kwbox /usr/bin/kwbox.off; pkill -f 'kwbox tty serve'; echo stopped-$((6*7))\n");
+		await waitFor(/^stopped-42\r?$/m, at);
+		await assert.rejects(vm.exec("true", [], { timeout: 1000 }), (e: unknown) => (e as { code?: string }).code === "ETIMEDOUT", "no exec service answers");
+		assert.equal(await vm.sync({ timeout: 6000 }), true, "the kernel's sync and a disk flush confirm it");
+		assert.equal((await vm.stop({ reason: "no clean shutdown" })).kind, "stopped");
+		disk.close();
+
+		disk = new FileDisk(file);
+		vm = await boot(t, { kernel: module, disks: [disk], log: () => {} });
+		({ s, waitFor } = screen(vm));
+		await waitFor(PROMPT);
+		at = s.text.length;
+		vm.write("cat /data/kept.txt; echo read-done-$?\n");
+		await waitFor(/^read-done-\d+\r?$/m, at);
+		assert.match(s.text.slice(at), /^kept-42\r?\nread-done-0\r?$/m, "the synced file survives an immediate stop and reboot");
+		await vm.stop({ reason: "done" });
+		disk.close();
+	});
+
 	// lz4 decompresses a cluster into its output pages as one buffer, which erofs maps with vm_map_ram(); the flat
 	// vmalloc (kernel.md, Memory model) cannot map scattered pages, so erofs bounces them through a contiguous buffer.
 	test("erofs: lz4 and lz4hc images, also with big physical clusters, read back what mkfs.erofs packed",

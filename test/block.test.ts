@@ -545,6 +545,17 @@ test("requestSync: a legacy guest confirmation and a successful disk flush are b
 	assert.equal(d.flushes.waiters.size, 0);
 });
 
+test("requestSync: a guest confirmation that could not be asked leaves it to a later flush", async () => {
+	const { d } = await openDisk();
+	const k = fakeKernel([d]);
+	let result: boolean | undefined;
+	const p = k.requestSync({ timeout: 2000 }, async () => undefined).then((ok) => (result = ok));
+	await tick();
+	assert.equal(result, undefined, "no flush since the request");
+	await d.flush();
+	assert.equal(await p, true);
+});
+
 test("requestSync: false on a timeout, and the bit is cleared", async () => {
 	const { d } = await openDisk();
 	const k = fakeKernel([d]);

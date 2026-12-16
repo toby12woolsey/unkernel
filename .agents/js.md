@@ -109,7 +109,10 @@ parts that are easy to get wrong.
   flush alone does not say the sync has written back: the guest also
   flushes for other reasons, before the sync's writeback. A kernel without
   those imports gets the older wait, for a flush of every persistent disk
-  issued after the call. False after the timeout (3 s by default); it then
+  issued after the call, after the guest's own `busybox sync` over vsock
+  exec where its service answers within half the timeout (where it does
+  not, or cannot start the program, the flush alone confirms; a sync that
+  ran and failed answers false). False after the timeout (3 s by default); it then
   clears the bit itself, because a kernel without IRQ 4 never does. Host
   file systems need no sync: each guest write(2) reaches the handler
   before it returns.

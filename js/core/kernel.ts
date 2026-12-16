@@ -949,11 +949,12 @@ export class Kernel {
 	 * disk (BlockDevice.persistent, with flushSeq and whenFlushed) has
 	 * succeeded. Older kernels use the instance's guest confirmation when
 	 * supplied and a new flush of every persistent disk. Without a guest
-	 * confirmation an unrelated flush can precede the sync's writeback.
+	 * confirmation (none supplied, or it answers undefined: the guest could
+	 * not be asked) an unrelated flush can precede the sync's writeback.
 	 * Resolves true then, or false after `timeout` ms. The last waiter clears
 	 * an unhandled bit on timeout. Resolves true at once when no disk is persistent.
 	 */
-	requestSync({ timeout = 3000 }: { timeout?: number } = {}, confirmGuest?: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
+	requestSync({ timeout = 3000 }: { timeout?: number } = {}, confirmGuest?: (signal: AbortSignal) => Promise<boolean | undefined>): Promise<boolean> {
 		const disks = this.block.disks.filter((d) => d.persistent && typeof d.whenFlushed === "function");
 		if (!disks.length) return Promise.resolve(true);
 		if (this.irqAddr === undefined || this.result) {
@@ -980,7 +981,7 @@ export class Kernel {
 				// include the newest flush issued before it finished.
 				const written = async () => {
 					if (this.syncReports) await this.syncs.whenFlushed(after, ac.signal);
-					else if (confirmGuest && !await confirmGuest(ac.signal)) return false;
+					else if (confirmGuest && await confirmGuest(ac.signal) === false) return false;
 					if (ac.signal.aborted) return false;
 					await Promise.all(disks.map((d, i) => {
 						const latest = (d.flushSeq ?? 0) - 1;
