@@ -146,7 +146,8 @@ COPY test/guest/a64/ ./test/guest/a64/
 COPY test/guest/kbench.c ./test/guest/
 COPY kernel/ ./kernel/
 RUN kernel/build.sh kernel && kernel/build.sh smp
-COPY js/core/ ./js/core/
+# The bundle and data disk tools use the SDK's disk and patch code.
+COPY js/ ./js/
 COPY --from=guest-base /src/vendor/build/initramfs/base.cpio /src/vendor/build/initramfs/base-test.cpio ./vendor/build/initramfs/
 # The template, then the bundle (UP kernel, base.cpio, the template and the
 # patch to the SMP kernel, which KW_SMP=1 requires).
