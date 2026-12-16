@@ -56,6 +56,27 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=qemu-reference /usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64
 ENV PATH="/usr/lib/llvm-14/bin:$PATH"
+# The pinned Binaryen of kernel/build.sh lowers the JIT harness to memory32,
+# as the kernel is, for a64-test.mjs. With WASM_OPT set, a missing or
+# failing lowering fails the checks instead of skipping that mode.
+COPY kernel/build.sh /tmp/kernel-build.sh
+RUN set -eux; \
+    eval "$(grep -E '^BINARYEN_(VERSION|SHA256_(x86_64|aarch64))=[0-9a-f]+$' /tmp/kernel-build.sh)"; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) sum="$BINARYEN_SHA256_x86_64" ;; \
+      aarch64) sum="$BINARYEN_SHA256_aarch64" ;; \
+      *) echo "Unsupported build architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    v="version_$BINARYEN_VERSION"; \
+    curl -fsSL --retry 3 "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-$arch-linux.tar.gz" -o /tmp/binaryen.tar.gz; \
+    printf '%s  %s\n' "$sum" /tmp/binaryen.tar.gz | sha256sum -c -; \
+    mkdir -p /opt/binaryen; \
+    tar -xzf /tmp/binaryen.tar.gz -C /opt/binaryen --strip-components=1; \
+    rm /tmp/binaryen.tar.gz /tmp/kernel-build.sh; \
+    /opt/binaryen/bin/wasm-opt --version; \
+    /opt/binaryen/bin/wasm-opt --help | grep -q -- --table64-lowering
+ENV WASM_OPT=/opt/binaryen/bin/wasm-opt
 COPY build.zig build.zig.zon ./
 COPY src/ ./src/
 COPY include/ ./include/
