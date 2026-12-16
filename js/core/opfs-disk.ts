@@ -241,6 +241,8 @@ function readAll(f: OpfsSyncFile, buf: Uint8Array, at: number): number {
 const extentName = (x: number) => `e${x}`;
 const isInUse = (e: unknown) => (e as Error)?.name === "DiskInUseError";
 const isClosedHandle = (e: unknown) => (e as Error)?.name === "InvalidStateError" && (e as Error).message === "AccessHandle is closed";
+/** How often one request reopens a handle the browser keeps closing before it fails. */
+const REOPENS = 3;
 
 /**
  * A disk in an OpfsDiskDir; see the top of this file. Make one with
@@ -433,10 +435,14 @@ export class OpfsDisk implements BlockDevice {
 		this.#sealed = false;
 	}
 
-	#prepareWrite(retry = true): MaybePromise<void> {
-		const lock = this.#ensureLock(retry);
-		if (lock) return lock.then(() => this.#prepareWrite(false));
-		this.#touch();
+	#prepareWrite(): MaybePromise<void> {
+		return this.#withLock(() => this.#touch());
+	}
+
+	/** Run fn once the metadata lock is checked held, reopening it at most `reopens` times first. */
+	#withLock<T>(fn: () => T, reopens = REOPENS): T | Promise<Awaited<T>> {
+		const lock = this.#ensureLock(reopens > 0);
+		return lock ? lock.then(() => this.#withLock(fn, reopens - 1)) as Promise<Awaited<T>> : fn();
 	}
 
 	/** The browser can revoke a single extent handle or the metadata lock as well. */
@@ -518,29 +524,34 @@ export class OpfsDisk implements BlockDevice {
 	}
 
 	/** Reopen an existing extent after its access handle closed. Keep its dirty state. */
-	async #reopenExtent(x: number, old: OpfsSyncFile): Promise<OpfsSyncFile> {
+	async #reopenExtent(x: number, old: OpfsSyncFile, reopens = REOPENS): Promise<OpfsSyncFile> {
 		await this.#ensureLock();
 		let next: OpfsSyncFile | undefined;
 		try {
-			next = await this.dir.open(extentName(x), false);
+			const f = next = await this.dir.open(extentName(x), false);
 			// An extent's invalidation can arrive before the metadata notification.
-			await this.#ensureLock();
-			while (this.#reopening) await this.#reopening;
-			if (this.#storageLost) throw this.#storageLost;
-			if (this.#open.get(x) !== old || !this.#meta) throw new Error(`${this.name}: closed`);
-			if (next.getSize() !== this.#sizes.get(x)) {
-				throw this.#storageLost = new Error(`${this.name}: extent ${x} changed size while its handle was closed`);
-			}
-			this.#open.delete(x);
-			this.#open.set(x, next);
+			await this.#withLock(() => {
+				if (this.#storageLost) throw this.#storageLost;
+				if (this.#open.get(x) !== old || !this.#meta) throw new Error(`${this.name}: closed`);
+				if (f.getSize() !== this.#sizes.get(x)) {
+					throw this.#storageLost = new Error(`${this.name}: extent ${x} changed size while its handle was closed`);
+				}
+				this.#open.delete(x);
+				this.#open.set(x, f);
+			});
+			next = undefined;
 			this.stats.opens++;
 			this.log(`[host] ${this.name}: reopened extent ${x} after its access handle closed`);
-			const reopened = next;
-			next = undefined;
-			return reopened;
+			return f;
 		} catch (e) {
 			if ((e as Error)?.name === "NotFoundError") {
 				throw this.#storageLost = new Error(`${this.name}: extent ${x} disappeared while its handle was closed`, { cause: e });
+			}
+			// The browser closed the new handle too before it was used.
+			if (isClosedHandle(e) && reopens > 0 && !this.#storageLost) {
+				try { next?.close(); } catch {}
+				next = undefined;
+				return this.#reopenExtent(x, old, reopens - 1);
 			}
 			throw e;
 		} finally {
@@ -548,30 +559,30 @@ export class OpfsDisk implements BlockDevice {
 		}
 	}
 
-	/** Run one extent operation and retry once if the browser closed its handle. */
+	/** Run one extent operation, reopening its handle (at most REOPENS times) where the browser closed it. */
 	#useExtent(x: number, create: boolean, run: (file: OpfsSyncFile | null) => void, copyForRetry = () => run, verifyLock = false): MaybePromise<void> {
-		const use = (file: OpfsSyncFile | null, retry = true): MaybePromise<void> => {
+		let op = run;
+		const use = (file: OpfsSyncFile | null, reopens = REOPENS, verify = verifyLock): MaybePromise<void> => {
 			if (this.#storageLost) throw this.#storageLost;
 			if (!this.#meta) throw new Error(`${this.name}: closed`);
-			const lock = verifyLock ? this.#ensureLock(retry) : this.#reopening;
-			if (lock) return lock.then(() => use(file, false));
-			try {
-				run(file);
-			} catch (e) {
-				if (!file || !isClosedHandle(e)) throw e;
-				const retry = copyForRetry();
-				return this.#reopenExtent(x, file).then(async (next) => {
-					while (this.#reopening) await this.#reopening;
-					this.#ensureLock(false);
-					retry(next);
-				});
-			}
+			const go = (): MaybePromise<void> => {
+				try {
+					op(file);
+				} catch (e) {
+					if (!file || !isClosedHandle(e) || reopens <= 0) throw e;
+					op = copyForRetry();
+					// After a reopen the lock is checked, as for a write.
+					return this.#reopenExtent(x, file).then((next) => use(next, reopens - 1, true));
+				}
+			};
+			if (verify) return this.#withLock(go, reopens);
+			return this.#reopening ? this.#reopening.then(() => use(file, reopens, verify)) : go();
 		};
 		const file = this.#file(x, create);
-		return file instanceof Promise ? file.then(use) : use(file);
+		return file instanceof Promise ? file.then((f) => use(f)) : use(file);
 	}
 
-	async #openExtent(x: number, create: boolean): Promise<OpfsSyncFile | null> {
+	async #openExtent(x: number, create: boolean, reopens = REOPENS): Promise<OpfsSyncFile | null> {
 		const had = this.#present.has(x);
 		let f: OpfsSyncFile;
 		try {
@@ -586,22 +597,20 @@ export class OpfsDisk implements BlockDevice {
 		}
 		try {
 			// Evicting a dirty handle can flush data after the asynchronous open.
-			const lock = this.#ensureLock();
-			if (lock) {
-				await lock;
-				while (this.#reopening) await this.#reopening;
-				this.#ensureLock(false);
-			}
-			const size = f.getSize();
-			this.#evict();
-			this.#open.set(x, f);
-			this.#present.add(x);
-			this.#sizes.set(x, size);
-			this.stats.opens++;
-			if (!had) this.stats.creates++;
-			return f;
+			return await this.#withLock(() => {
+				const size = f.getSize();
+				this.#evict();
+				this.#open.set(x, f);
+				this.#present.add(x);
+				this.#sizes.set(x, size);
+				this.stats.opens++;
+				if (!had) this.stats.creates++;
+				return f;
+			});
 		} catch (e) {
 			try { f.close(); } catch {}
+			// The browser closed the new handle before it was used.
+			if (isClosedHandle(e) && reopens > 0 && !this.#storageLost) return this.#openExtent(x, create, reopens - 1);
 			throw e;
 		}
 	}
@@ -665,19 +674,17 @@ export class OpfsDisk implements BlockDevice {
 
 	/** Remove extent x's file (it reads as zeros then). */
 	async #drop(x: number): Promise<void> {
-		const lock = this.#ensureLock();
-		if (lock) {
-			await lock;
-			while (this.#reopening) await this.#reopening;
-			this.#ensureLock(false);
-		}
-		if (this.#readAheadExtent === x) this.#readAheadEnd = -1;
-		if (!this.#present.has(x)) return;
-		const f = this.#open.get(x);
-		if (f) {
-			this.#open.delete(x);
-			try { f.close(); } catch {}
-		}
+		const present = await this.#withLock(() => {
+			if (this.#readAheadExtent === x) this.#readAheadEnd = -1;
+			if (!this.#present.has(x)) return false;
+			const f = this.#open.get(x);
+			if (f) {
+				this.#open.delete(x);
+				try { f.close(); } catch {}
+			}
+			return true;
+		});
+		if (!present) return;
 		await this.dir.remove(extentName(x));
 		this.#dirty.delete(x);
 		this.#present.delete(x);
@@ -885,22 +892,30 @@ export class OpfsDisk implements BlockDevice {
 		}, true);
 	}
 
+	/**
+	 * Flush every written extent (with none, check the lock), reopening a
+	 * handle the browser closed: at once, or a promise where that waits.
+	 */
+	#flushAll(): MaybePromise<void> {
+		return this.#runIO((submit) => {
+			if (this.#storageLost) throw this.#storageLost;
+			if (!this.#dirty.size) submit(this.#ensureLock());
+			for (const x of [...this.#dirty]) {
+				// A whole-extent discard or an eviction queued ahead on x can leave it clean.
+				submit(this.#serial(x, () => this.#dirty.has(x)
+					? this.#useExtent(x, false, (f) => this.#flushExtent(x, f), undefined, true)
+					: this.#ensureLock()));
+			}
+		}, true);
+	}
+
 	/** Flush every extent written since the last flush once earlier requests have finished. */
 	flush(): MaybePromise<void> {
 		this.#check();
 		const seq = this.flushes.begin();
 		this.stats.flushes++;
 		const run = () => {
-			const flushed = this.#runIO((submit) => {
-				if (this.#storageLost) throw this.#storageLost;
-				if (!this.#dirty.size) submit(this.#ensureLock());
-				for (const x of [...this.#dirty]) {
-					// A whole-extent discard or an eviction queued ahead on x can leave it clean.
-					submit(this.#serial(x, () => this.#dirty.has(x)
-						? this.#useExtent(x, false, (f) => this.#flushExtent(x, f), undefined, true)
-						: this.#ensureLock()));
-				}
-			}, true);
+			const flushed = this.#flushAll();
 			if (flushed) return flushed.then(() => this.flushes.done(seq));
 			this.flushes.done(seq);
 		};
@@ -916,20 +931,19 @@ export class OpfsDisk implements BlockDevice {
 		return { name: this.name, identity: `store ${this.name} ${this.identity} uid=${this.uid}`, gen: this.gen };
 	}
 
-	/** At the consistent point (nothing in flight): flush every written extent now; the next write starts a new generation. */
+	/**
+	 * At the consistent point (nothing in flight): flush every written
+	 * extent, now unless a handle the browser closed meanwhile must be
+	 * reopened first (`done`; requests on the extent wait for it). The next
+	 * write starts a new generation.
+	 */
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
 		const state = this.snapshotState();
 		if (this.#storageLost) throw this.#storageLost;
 		if (this.#reopening || this.#tails.size) throw new Error(`${this.name}: a request is in flight`);
-		try {
-			this.#meta!.getSize();
-			this.#flushDirty();
-		} catch (e) {
-			this.#fail(e);
-			throw e;
-		}
+		const flushed = this.#flushAll();
 		this.#sealed = true;
-		return { state, done: Promise.resolve() };
+		return { state, done: flushed ?? Promise.resolve() };
 	}
 
 	// --- management ----------------------------------------------------------

@@ -490,6 +490,60 @@ test("closed metadata and extent handles reopen for the same disk before a new g
 	d.close();
 });
 
+test("a seal reopens handles the browser closed while the disk was idle and makes the writes durable", async () => {
+	for (const names of [["meta"], ["e0"], ["meta", "e0"]]) {
+		const { dir, d } = await fresh();
+		await d.write(0, [fill(1)]);
+		await d.write(E, [fill(2)]);
+		dir.invalidate(...names);
+		const { state, done } = d.snapshotSeal();
+		await done;
+		assert.deepEqual(dir.files.get("e0")!.durable, fill(1), names.join(","));
+		assert.deepEqual(dir.files.get("e1")!.durable, fill(2), names.join(","));
+		assert.equal(state.gen, d.gen);
+		assert.ok(dir.files.get("meta")!.open, "the metadata lock is held again");
+		// The seal still counts: the next write starts a new generation.
+		await d.write(B, [fill(3)]);
+		assert.equal(d.gen, state.gen + 1);
+		await d.flush();
+		assert.deepEqual(dir.files.get("e0")!.durable, Uint8Array.from([...fill(1), ...fill(3)]));
+		d.close();
+	}
+});
+
+test("a seal fails, and makes nothing durable, when another opener took the revoked lock", async () => {
+	const errors: unknown[] = [];
+	const { dir, d } = await fresh(64 * MiB, { onError: (e) => errors.push(e) });
+	await d.write(0, [fill(1)]);
+	dir.invalidate("meta");
+	const other = await OpfsDisk.open(dir, { name: "kwdisk:test", ...quiet });
+	await other.write(E, [fill(2)]);
+	await assert.rejects(async () => d.snapshotSeal().done, /could not reopen the data disk/);
+	assert.equal(dir.files.get("e0")!.durable.length, 0);
+	assert.equal(errors.length, 1, "the failure is reported once");
+	d.close();
+	other.close();
+});
+
+test("a new extent handle the browser closes while the metadata lock is recovered is opened again", async () => {
+	const { dir, d } = await fresh();
+	await d.write(0, [fill(1)]);
+	const waitPending = async () => { while (!dir.pending.length) await new Promise((r) => setTimeout(r, 0)); };
+	dir.holdOpens = true;
+	const write = d.write(E, [fill(2)]);
+	assert.equal(dir.pending.length, 1, "e1 is being opened");
+	dir.invalidate("meta");
+	dir.release();
+	await waitPending(); // the metadata file, being reopened
+	dir.invalidate("e1"); // a second revocation reaches the new handle
+	dir.holdOpens = false;
+	dir.release();
+	await write;
+	await d.flush();
+	assert.deepEqual(dir.files.get("e1")!.durable, fill(2));
+	d.close();
+});
+
 test("a read can reopen an existing disk when both its extent and metadata handles close", async () => {
 	const { dir, d } = await fresh();
 	await d.write(0, [fill(1)]);

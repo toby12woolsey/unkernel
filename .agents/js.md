@@ -249,8 +249,9 @@ parts that are easy to get wrong.
   synchronously (no flush can be queued: nothing is in flight) and saves
   them as the next save in the chain, so later guest writes go to later
   saves. OpfsDisk keeps it in its header, written and flushed before the
-  first write of each generation; its seal flushes every written extent
-  synchronously; its identity is a CowDisk store's of the same name
+  first write of each generation; its seal flushes every written extent,
+  synchronously unless a handle the browser closed must be reopened first
+  (the seal's `done` waits for that); its identity is a CowDisk store's of the same name
   (`store kwdisk:<name> <identity> uid=<uid>`), so a disk copied between
   them with its uid and generation (`migrateDataDisk()`) resumes the same
   snapshot. FileDisk keeps it in `<image>.kwsnap` (`{"uid", "gen"}`, created
