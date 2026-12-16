@@ -89,8 +89,8 @@ RUN qemu-aarch64 --version && llvm-mc --version >/dev/null \
  && node test/a64-simd-fuzz.mjs --fp 1000 \
  && echo 'A64 and SIMD checks passed' > /tmp/cpu-results.txt
 
-# kwtty reports the size of replayed output on reattach. Build the
-# matching guest tools without changing either verified release kernel.
+# The base initramfs of this checkout: base.cpio for the bundle and
+# base-test.cpio (with kwtest and abitest) for the kernel checks.
 FROM toolchain AS guest-base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends binutils \
@@ -103,21 +103,70 @@ COPY va/ ./va/
 COPY test/vk/guest/ ./test/vk/guest/
 RUN KW_RELEASE=1 guest/base/build.sh
 
+# The patched wasm-ld the kernels link with, built as the release workflow
+# builds it (clang 22 from apt.llvm.org). Only its own inputs invalidate
+# this layer: it takes about an hour on two cores. lld is linked
+# statically, so the LLVM sources and build tree are dropped.
+FROM ubuntu:24.04 AS kernel-toolchain
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl git gcc g++ make cmake ninja-build \
+      flex bison bc m4 perl python3 libelf-dev xz-utils zstd bzip2 e2fsprogs patch; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/keyrings/apt.llvm.org.asc; \
+    echo 'deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' \
+      > /etc/apt/sources.list.d/llvm-22.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22; \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=toolchain /usr/local/bin/node /usr/local/bin/node
+COPY --from=toolchain /opt/zig /opt/zig
+ENV PATH="/usr/lib/llvm-22/bin:/opt/zig:$PATH"
+WORKDIR /src
+COPY kernel/build.sh ./kernel/
+COPY kernel/tools/env.sh ./kernel/tools/
+COPY kernel/patches/llvm/ ./kernel/patches/llvm/
+RUN set -eux; \
+    kernel/build.sh toolchain; \
+    mv vendor/build/lld22/bin/lld /tmp/lld; \
+    rm -rf vendor/build/lld22 vendor/src/llvm22; \
+    mkdir -p vendor/build/lld22/bin; \
+    mv /tmp/lld vendor/build/lld22/bin/lld; \
+    vendor/toolchain/bin/wasm-ld --version
+
+# The UP and SMP kernels of this checkout (its kernel patches and kwemu),
+# bundled with its base initramfs and the data disk template. The kernel
+# tree comes from a mirror of kernel.org's stable tree, at the same commit.
+FROM kernel-toolchain AS kernel
+ENV LINUX_REPO=https://github.com/gregkh/linux.git
+COPY build.zig build.zig.zon ./
+COPY src/ ./src/
+COPY include/ ./include/
+COPY test/guest/a64/ ./test/guest/a64/
+COPY test/guest/kbench.c ./test/guest/
+COPY kernel/ ./kernel/
+RUN kernel/build.sh kernel && kernel/build.sh smp
+COPY js/core/ ./js/core/
+COPY --from=guest-base /src/vendor/build/initramfs/base.cpio /src/vendor/build/initramfs/base-test.cpio ./vendor/build/initramfs/
+# The template, then the bundle (UP kernel, base.cpio, the template and the
+# patch to the SMP kernel, which KW_SMP=1 requires).
+RUN KW_SMP=1 kernel/build.sh datadisk \
+ && ls -l vendor/build/bundle/unkernel.wasm \
+ && sha256sum vendor/build/bundle/unkernel.wasm
+
 FROM toolchain AS build
 COPY . .
 RUN npm install --global pnpm@12.14.0 \
  && pnpm install --frozen-lockfile
 
-# Reuse the verified kernel pair with this checkout's guest and Ubuntu image.
-COPY --from=guest-base /src/vendor/build/initramfs/base.cpio /tmp/base.cpio
-ARG KW_BUNDLE_URL=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6/unkernel.wasm
-ARG KW_BUNDLE_SHA256=462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b
+# This checkout's kernel bundle with its guest and Ubuntu image; Alpine,
+# Debian and the GL and Vulkan renderers come from the release.
+COPY --from=kernel /src/vendor/build/bundle/unkernel.wasm vendor/build/bundle/
+COPY --from=kernel /src/vendor/build/initramfs/ vendor/build/initramfs/
 RUN set -eu; \
     release=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6; \
     fetch() { curl -fsSL --retry 3 "$1" -o "$2"; printf '%s  %s\n' "$3" "$2" | sha256sum -c -; }; \
-    mkdir -p vendor/build/bundle vendor/build/distro vendor/build/gl-wasm vendor/build/vk; \
-    fetch "$KW_BUNDLE_URL" /tmp/release.wasm "$KW_BUNDLE_SHA256"; \
-    node .erofs-verification/rebundle.mjs /tmp/release.wasm /tmp/base.cpio vendor/build/bundle/unkernel.wasm; \
+    mkdir -p vendor/build/distro vendor/build/gl-wasm vendor/build/vk; \
     fetch "$release/alpine.erofs" vendor/build/distro/alpine.erofs 562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc; \
     fetch "$release/debian.erofs" vendor/build/distro/debian.erofs 15c80aff5089bf6cbcd82964bcecafa1bea5086aa526170bcbd4974b947cdf78; \
     fetch "$release/distros.json" /tmp/released-distros.json dfc6d8fa14157817715307b45925764fd30ccd0a7bacc7ececda778d1adf2d01; \
@@ -154,6 +203,19 @@ RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
  && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty \
  && UNKERNEL_TEST_CONCURRENCY=2 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
 RUN node --test --test-concurrency=1 test/profile.test.ts test/serial.test.ts test/usb.test.ts test/bluetooth.test.ts
+# The kernel's checks on this bundle, as the release workflow runs them:
+# kwtest (vfork parking among them) and abitest on one CPU and on two.
+RUN set -eu; \
+    for cpus in 1 2; do \
+      for t in kwtest abitest; do \
+        status=0; \
+        node js/cli.ts --timeout 900 --smp "$cpus" --initrd base-test \
+          --append "console=hvc0 rdinit=/usr/bin/$t" </dev/null > /tmp/$t.log 2>&1 || status=$?; \
+        grep -v '^ok' /tmp/$t.log | tail -40; \
+        [ "$status" = 0 ] && grep -q "$t: 0 failure(s)" /tmp/$t.log \
+          || { echo "$t on $cpus CPU(s) failed (exit $status)"; exit 1; }; \
+      done; \
+    done
 RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium \
  && rm -rf /var/lib/apt/lists/*
