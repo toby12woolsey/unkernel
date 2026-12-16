@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createKernel, createImageFromKwsparse, bundledBoot, decodeSnapshot, encodeSnapshot, openDistroDisk, snapshotDiskMismatch } from "../js/node.ts";
+import { createKernel, createImageFromKwsparse, bundledBoot, decodeSnapshot, encodeSnapshot, openDistroDisk, snapshotDiskMismatch, verifySnapshotDisks } from "../js/node.ts";
 import { readDistroHeader } from "../js/core/block.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -598,7 +598,10 @@ test("a file snapshot passes the HTTP disk identity check when both sides give t
 		assert.match(snapshotDiskMismatch([plain.snapshotState()], [overHttp]) ?? "",
 			/was changed by another program after the snapshot .*, or it is the same image from another file or URL/);
 		assert.equal(snapshotDiskMismatch([hashed.snapshotState()], [overHttpHashed]), null);
-		assert.match(snapshotDiskMismatch([plain.snapshotState()], [overHttpHashed]) ?? "", /was given a SHA-256, but the snapshot knows this image by its source/);
+		assert.match(snapshotDiskMismatch([plain.snapshotState()], [overHttpHashed]) ?? "", /was given a SHA-256, but the snapshot knows this image by its source \(.*\), and this one has another/);
+		// A snapshot saved before the caller gave the hash: the same URL, size and ETag still match.
+		assert.equal(snapshotDiskMismatch([overHttp.snapshotState()], [overHttpHashed]), null);
+		assert.equal(await verifySnapshotDisks([overHttp.snapshotState()], [overHttpHashed]), null);
 		const other = await openDistroDisk(url, { prefetch: false, sha256: "0".repeat(64) });
 		disks.push(other);
 		assert.match(snapshotDiskMismatch([hashed.snapshotState()], [other]) ?? "", new RegExp(`was given the SHA-256 0{64}, the snapshot's image has ${hash}`));

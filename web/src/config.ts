@@ -239,6 +239,8 @@ export interface DistroEntry {
 	size: number;
 	/** Its /usr/lib/kw-image where the list knows it (else boot.ts reads it from the guest). */
 	imageId?: string;
+	/** Its SHA-256 (hex), the stamp snapshots record for it: they resume on the same image whatever its URL. */
+	sha256?: string;
 }
 
 /** The images offered, debian first. */

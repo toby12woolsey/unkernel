@@ -307,7 +307,8 @@ function compareSnapshotDisks(saved: DiskSnapshotState[], disks: BlockDevice[], 
 			if (s.stamp === undefined && now.stamp === undefined)
 				return `disk ${diskName(i)} (${now.name}) could not verify the distro contents`;
 		}
-		if ((now.stamp ?? "") !== (s.stamp ?? "")) return stampMismatch(`disk ${diskName(i)} (${now.name})`, s, now);
+		if ((now.stamp ?? "") !== (s.stamp ?? "") && !(d instanceof DistroDisk && d.stampMatches(s.stamp)))
+			return stampMismatch(`disk ${diskName(i)} (${now.name})`, s, now);
 	}
 	return null;
 }
@@ -319,7 +320,7 @@ export async function verifySnapshotDisks(saved: DiskSnapshotState[], disks: Blo
 		const s = saved[i];
 		if (!(disk instanceof DistroDisk) || !s?.contentDigest) continue;
 		const now = disk.snapshotState();
-		if (now.identity !== s.identity || now.contentDigest || now.stamp !== undefined && now.stamp === s.stamp) continue;
+		if (now.identity !== s.identity || now.contentDigest || disk.stampMatches(s.stamp)) continue;
 		try {
 			const contentDigest = await disk.verifySnapshotContent();
 			if (!contentDigest) throw new Error("SHA-256 is unavailable");
@@ -341,7 +342,7 @@ function stampMismatch(disk: string, s: DiskSnapshotState, now: DiskSnapshotStat
 	const was = /^sha256=(.*)$/.exec(s.stamp ?? "")?.[1], is = /^sha256=(.*)$/.exec(now.stamp ?? "")?.[1];
 	if (was && is) return `${disk} was given the SHA-256 ${is}, the snapshot's image has ${was}`;
 	if (was) return `${disk}: the snapshot knows this image by its SHA-256 (${was}): give that as the distro's sha256`;
-	if (is) return `${disk} was given a SHA-256, but the snapshot knows this image by its source (${s.stamp ?? "-"}): restore without sha256`;
+	if (is) return `${disk} was given a SHA-256, but the snapshot knows this image by its source (${s.stamp ?? "-"}), and this one has another`;
 	const changed = `${disk} was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
 	return s.identity.startsWith("distro ") ? `${changed}, or it is the same image from another file or URL (a snapshot taken with the image's sha256 restores from any copy)` : changed;
 }

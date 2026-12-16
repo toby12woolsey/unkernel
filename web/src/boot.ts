@@ -1799,7 +1799,7 @@ export function start(): void {
 		// Inline: opened while the kernel downloads (one Range request and the first 64 KiB).
 		const tDistro = performance.now();
 		const distroOpening = distro && !cfg.worker
-			? openDistroDisk(distro.url, { log: (m) => { console.log(m); ui.hostLog(m); } }).then((d) => ({ d, ms: performance.now() - tDistro }))
+			? openDistroDisk(distro.url, { sha256: distro.sha256, log: (m) => { console.log(m); ui.hostLog(m); } }).then((d) => ({ d, ms: performance.now() - tDistro }))
 			: null;
 		distroOpening?.catch(() => {}); // awaited below
 		const session = sessionInfo();
@@ -2005,7 +2005,8 @@ export function start(): void {
 					cpus: smp ? cfg.cpus : undefined, // the worker starts the other CPUs (js/web/cpu.ts)
 					shared: cfg.shared ? undefined : false, // shared memory where the page is cross-origin isolated (?shared=0: never)
 					disks: dataDisks as DiskSpec[], onDiskError: (_i, e) => saveError(e),
-					distro: distro?.url, // a spec the page makes (relative to the page); the worker opens it
+					// The worker opens it; with its SHA-256 a snapshot records that, not the URL and ETag.
+					distro: distro ? { kind: "http", url: new URL(distro.url, location.href).href, readOnly: true, ...(distro.sha256 ? { sha256: distro.sha256 } : {}) } : undefined,
 					net: netSpec(), // Wisp, in the worker (net.ts)
 					restore, transferRestore: true, // the snapshot is read for this boot only
 				});

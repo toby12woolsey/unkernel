@@ -11,7 +11,7 @@
 //   kernelSmpUrl  its SMP kernel the same way, or null (no SMP patch, or `smp: false`)
 //   glUrl         the guest GL renderer (virgl.mjs), or null (none, or `gl: false`)
 //   vkShaderUrl   the guest Vulkan translator (kwvk-naga.wasm), or null (none, or `vk: false`)
-//   distros       the images: { name, url, size, imageId? }
+//   distros       the images: { name, url, size, imageId?, sha256? (not in dev) }
 //   kernelFrom    why this kernel (pageSource()'s `why`)
 //
 // The dev server answers the files itself:
@@ -126,7 +126,9 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 				vk = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
 			}
 			const images = dev ? await (devImages ??= rescanImages(s)) : buildImages || s.remote ? s.distros : [];
-			const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
+			// A build's and a release's images have content-addressed URLs; the dev server rebuilds them in place.
+			const distros = images.map(({ name, url, size, imageId, sha256 }) => ({ name, url, size, ...(imageId ? { imageId } : {}),
+				...(!dev && /^[0-9a-f]{64}$/.test(sha256) ? { sha256 } : {}) }));
 			return [
 				`export const kernelUrl = ${up};`,
 				`export const kernelSmpUrl = ${smp};`,

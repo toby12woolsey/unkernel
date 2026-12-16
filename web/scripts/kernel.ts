@@ -135,9 +135,11 @@ export interface PageDistro {
 	size: number;
 	/** Its /usr/lib/kw-image, where distros.json gives it (else the page reads it from the guest). */
 	imageId?: string;
+	/** Its SHA-256 (hex): the stamp the page's snapshots record for it (openDistroDisk's `sha256`). */
+	sha256?: string;
 }
 
-/** A PageDistro and the file behind it (not given to the page). */
+/** A PageDistro and the file behind it (the file is not given to the page). */
 export interface PageImage extends PageDistro {
 	file: string;
 	sha256: string;

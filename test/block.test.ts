@@ -616,6 +616,36 @@ test("a snapshot accepts identical read-only distro bytes at a new location", as
 	assert.match((await verifySnapshotDisks([state], [unstamped]))!, /different distro contents/);
 });
 
+test("a distro opened with its sha256 seals without reading the image and accepts a snapshot saved from the same source without it", async () => {
+	const image = new Uint8Array(128 * 1024);
+	new DataView(image.buffer).setUint32(1024, 0xe0f5e1e2, true);
+	image.set(new TextEncoder().encode("kwroot"), 1024 + 64);
+	let read = 0;
+	const open = (stamp: string, sha256?: string) => DistroDisk.open({
+		size: image.length,
+		read(off, views) { for (const v of views) { read += v.length; v.set(image.subarray(off, off + v.length)); off += v.length; } },
+		write() { throw new Error("read-only"); },
+		snapshotState: () => ({ stamp, name: stamp, identity: stamp, gen: 0 }),
+	}, sha256 === undefined ? {} : { sha256 });
+	const hash = "a".repeat(64);
+	// Saved without the hash, before its digest was known (it can time out).
+	const saved = (await open("https://example.invalid/d.erofs size etag")).snapshotState();
+	const hashed = await open("https://example.invalid/d.erofs size etag", hash);
+	read = 0;
+	const { state, done } = hashed.snapshotSeal();
+	await done;
+	assert.equal(state.stamp, `sha256=${hash}`);
+	assert.equal(await verifySnapshotDisks([saved], [hashed]), null);
+	assert.equal(snapshotDiskMismatch([saved], [hashed]), null);
+	assert.equal(read, 0, "neither the seal nor the check read the image");
+	const elsewhere = await open("https://example.invalid/other.erofs size etag", hash);
+	read = 0;
+	assert.match((await verifySnapshotDisks([saved], [elsewhere]))!, /knows this image by its source/);
+	assert.equal(read, 0, "no saved digest: nothing to read");
+	// Without the hash, the source's stamp must still match exactly.
+	assert.match(snapshotDiskMismatch([saved], [await open("https://example.invalid/other.erofs size etag")])!, /changed by another program/);
+});
+
 test("a stalled distro read cannot keep a checkpoint or cleanup waiting", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const image = new Uint8Array(128 * 1024);

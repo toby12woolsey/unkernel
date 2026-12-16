@@ -19,8 +19,10 @@
 // image from another place (a file in Node, a URL on another host). The
 // hash is the caller's word, as an ETag is the server's; an HTTP image is
 // still held to the ETag it first had (HttpBase strict; by its size only
-// with ignoreValidator). Without a supplied hash, sealing can also compute
-// a digest to verify the same bytes when restoring from another source.
+// with ignoreValidator). A snapshot saved without the hash still restores
+// from the same underlying stamp. Without a supplied hash, sealing can also
+// compute a digest (reading the whole image) to verify the same bytes when
+// restoring from another source.
 //
 // The distro header: guest/lib/image.sh writes one into the first 1024
 // bytes of an erofs image, which erofs (and ext4) leave unused (the
@@ -204,6 +206,17 @@ export class DistroDisk implements BlockDevice {
 		const stamp = stampOf(this.inner)?.stamp;
 		const contentDigest = this.#digest?.stamp === stamp ? this.#digest?.value : undefined;
 		return { name: this.info.name, identity: this.info.identity, gen: 0, stamp, contentDigest };
+	}
+
+	/**
+	 * Whether a snapshot's `stamp` names this image: its own, or with a
+	 * supplied sha256 also the underlying disk's (a snapshot saved before
+	 * the caller gave the hash, from the same file or URL, size and ETag).
+	 */
+	stampMatches(stamp: string | undefined): boolean {
+		if (stamp === undefined) return false;
+		if (stamp === this.snapshotState().stamp) return true;
+		return this.info.sha256 !== undefined && stamp === stampOf(this.inner)?.stamp;
 	}
 
 	/** Hash every byte without keeping a second copy of the image in memory. */
