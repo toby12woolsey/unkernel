@@ -25,10 +25,14 @@ try {
 
 	const checkpoint = await evalCall(async () => {
 		const snap = await KW.vm.snapshot({ stop: false });
-		return { disks: snap.disks.length, identity: snap.disks[0]?.identity, health: (await KW.vm.exec("/bin/echo", ["alive"])).stdout.trim() };
+		return { disks: snap.disks.length, identity: snap.disks[0]?.identity, stamp: snap.disks[0]?.stamp, digest: snap.disks[0]?.contentDigest ?? null,
+			health: (await KW.vm.exec("/bin/echo", ["alive"])).stdout.trim() };
 	});
 	assert.equal(checkpoint.disks, 1);
 	assert.match(checkpoint.identity, /^distro erofs /);
+	// The page names the image by its SHA-256, so sealing reads none of it.
+	assert.match(checkpoint.stamp, /^sha256=[0-9a-f]{64}$/);
+	assert.equal(checkpoint.digest, null);
 	assert.equal(checkpoint.health, "alive");
 	console.log("PASS worker checkpoint with Ubuntu over HTTP");
 
