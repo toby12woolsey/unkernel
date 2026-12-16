@@ -538,7 +538,7 @@ function goHelper(t: TestContext): string | null {
 	writeFileSync(join(dir, "go.mod"), GO_MOD);
 	writeFileSync(join(dir, "main.go"), GO_MAIN);
 	const env = { ...process.env, GOFLAGS: "-mod=mod" };
-	const r = spawnSync("go", ["build", "-o", bin, "."], { cwd: dir, env, encoding: "utf8", timeout: 600_000 });
+	const r = spawnSync("go", ["build", "-buildvcs=false", "-o", bin, "."], { cwd: dir, env, encoding: "utf8", timeout: 600_000 });
 	if (r.error) throw r.error;
 	assert.equal(r.status, 0, `wireguard-go helper build failed:\n${r.stderr}`);
 	return bin;
