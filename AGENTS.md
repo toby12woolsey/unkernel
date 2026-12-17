@@ -59,6 +59,10 @@ These cut across areas; each area file lists its own invariants.
   check `$KOUT/.config` after changing it.
 - Never use `switch_root` in the guest's init: it empties rootfs, the
   overlay's lower layer (data-disk.md).
+- The Docker image runs the committed kernel bundle
+  `kernel/prebuilt/unkernel.wasm`, not a build of the tree: after a change
+  to the kernel, kwemu (`src/`, `include/`) or the wasm-ld patches, rebuild
+  it and update `KW_BUNDLE_SHA256` (kernel/prebuilt/README.md).
 - The user's persistent disk is the OPFS directory `kwdisk/kwdata-v1` in
   worker mode and the IndexedDB store `kwdisk:kwdata-v1` otherwise: never
   clear either in code or tests, except the migration removing the blocks

@@ -13,6 +13,7 @@ reference for changing anything here is in `.agents/` (start at
 | `build.sh` | every kernel-side build step (below) |
 | `patches/linux/` | the kernel series on Linux v7.3.8 (`5c986616994`), applied as branch `kw-arm64-user` in `vendor/src/linux-wasm-kernel` (.agents/kernel.md, Tree and patch workflow) |
 | `patches/llvm/` | the wasm-ld patches (.agents/toolchain.md) |
+| `prebuilt/` | `unkernel.wasm`, the kernel bundle the Docker image runs, and how to rebuild it (`prebuilt/README.md`) |
 | `tools/` | `bundle.mjs` (the bundle), `kwdiff.mjs` (the UP-to-SMP patch), `kwsparse.mjs`, `fake-llvm/` (Kbuild's toolchain wrapper), `env.sh` (host tools and the build helpers) |
 
 ## Build

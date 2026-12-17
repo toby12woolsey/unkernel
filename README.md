@@ -1076,7 +1076,13 @@ page. For general guest internet access, pass `--build-arg KW_WISP=URL`
 with a Wisp server that accepts the page's origin. A running page can also
 select a relay with `?wisp=URL`.
 
-The image starts with the pinned upstream Wasm bundle. To use a rebuilt
+The image runs the kernel bundle committed in `kernel/prebuilt/`, built
+from this repository's kernel sources, with the checkout's own base system,
+and checks it with kwtest and abitest. It does not compile the kernel,
+which takes longer than the hosted build allows.
+[kernel/prebuilt/README.md](kernel/prebuilt/README.md) explains why and how
+to rebuild the bundle after a kernel change. Alpine, Debian and the GL and
+Vulkan renderers come from the pinned upstream release. To use another
 kernel bundle, pass `--build-arg KW_BUNDLE_URL=URL` and
 `--build-arg KW_BUNDLE_SHA256=SHA256` for that bundle.
 
