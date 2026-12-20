@@ -88,6 +88,40 @@ const pool = fpMode ? fpTemplates : templates;
 
 const hex = (w) => w.toString(16).padStart(8, "0");
 const words = new Set();
+const targets = new Map();
+if (fpMode && count >= 50000) {
+  for (const [name, base] of Object.entries({
+    FADDP: 0x7e30d800, FMAXNMP: 0x7e30c800, FMINNMP: 0x7eb0c800,
+    FMAXP: 0x7e30f800, FMINP: 0x7eb0f800,
+  })) {
+    targets.set(name + ".S", base);
+    targets.set(name + ".D", base | 0x400000);
+  }
+  targets.set("FMULX.S", 0x5e22dc00);
+  targets.set("FMULX.D", 0x5e62dc00);
+  targets.set("FMULX.2S", 0xe22dc00);
+  targets.set("FMULX.4S", 0x4e22dc00);
+  targets.set("FMULX.2D", 0x4e62dc00);
+  targets.set("FMULX.S.elem", 0x7f829000);
+  targets.set("FMULX.D.elem", 0x7fc29000);
+  targets.set("FMULX.2S.elem", 0x2f829000);
+  targets.set("FMULX.4S.elem", 0x6f829000);
+  targets.set("FMULX.2D.elem", 0x6fc29000);
+  targets.set("FRECPS.S", 0x5e22fc00);
+  targets.set("FRECPS.D", 0x5e62fc00);
+  targets.set("FRECPS.2S", 0xe22fc00);
+  targets.set("FRECPS.4S", 0x4e22fc00);
+  targets.set("FRECPS.2D", 0x4e62fc00);
+  targets.set("FRSQRTS.S", 0x5ea2fc00);
+  targets.set("FRSQRTS.D", 0x5ee2fc00);
+  targets.set("FRSQRTS.2S", 0xea2fc00);
+  targets.set("FRSQRTS.4S", 0x4ea2fc00);
+  targets.set("FRSQRTS.2D", 0x4ee2fc00);
+  for (const base of targets.values()) {
+    const start = rand32();
+    for (let i = 0; i < 256; i++) words.add(hex(base | ((start + 73 * i) & 1023)));
+  }
+}
 while (words.size < count) {
   const [m, v] = pool[rand32() % pool.length];
   words.add(hex(((rand32() & ~m) | v) >>> 0));
@@ -176,6 +210,11 @@ for (const w of diff) {
 
 // 3. results of the words both run
 const both = list.filter((w) => kw.get(w) && !qemuIll(w));
+for (const [name, base] of targets) {
+  const hits = both.filter(w => (parseInt(w, 16) & ~1023) === base).length;
+  console.log("hits", name, hits);
+  if (hits < 200) throw new Error("insufficient coverage: " + name);
+}
 // same batches on both sides (simdfptest seeds its states per batch)
 const qr = fpMode ? runBatches(qemu, ["-cpu", "cortex-a53"], "w", both, BATCH) : qm;
 const km = runBatches(join(prefix, "bin", "kwemu-harness"), [], "w", both, BATCH);
