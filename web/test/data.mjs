@@ -62,6 +62,10 @@ const diskInfo = (p) => p.evaluate(`JSON.stringify(KW.dataDisk && { persistent: 
 	stats: KW.dataDisk.stats, size: KW.dataDisk.size })`).then((s) => (s ? JSON.parse(s) : null));
 /** The data disk's status line in Settings' Storage section (#data-status: in the document while Settings is closed too, sysapps.ts). */
 const storageStatus = (p) => p.evaluate("document.getElementById('data-status').textContent");
+async function syncBeforeReload(page) {
+	if (await page.evaluate("KW.sync({ timeout: 2000 })") !== true)
+		throw new Error("KW.sync() did not confirm the data disk before reload");
+}
 
 const port = 23000 + Math.floor(Math.random() * 1000);
 const base = `http://127.0.0.1:${port}/`;
@@ -113,13 +117,13 @@ try {
 	check("reattached without seeding or reading the entire disk", info.persistent && !info.seeded && info.stored > TEMPLATE_BLOCKS + mb * 256 && info.stats.storeBlocksRead < info.stored,
 		`${info.stored} stored, ${info.mem} in memory, ${info.stats.storeBlocksRead} blocks read so far`);
 	r = await a.run(`${MOUNT} && cat /mnt/kwdata/marker.txt && md5sum /mnt/kwdata/big | cut -d' ' -f1`);
-	check("marker and file survive the reload", r.out.includes(marker) && r.out.includes(md5), r.out.replace(/\n/g, " | "));
+	check("marker and file survive the reload", r.rc === 0 && r.out.includes(marker) && r.out.includes(md5), r.out.replace(/\n/g, " | "));
 	r = await a.run("cat ~/unsynced.txt");
-	check("a file written without a guest sync survives (KW.sync)", r.out.includes(marker), r.out);
+	check("a file written without a guest sync survives (KW.sync)", r.rc === 0 && r.out === marker, r.out);
 	r = await a.run(`${ROOT}; echo ${marker} | sudo tee /etc/kw-overlay-test >/dev/null; sync; sudo cat /data/distros/alpine/upper/etc/kw-overlay-test`);
 	check("overlay: / is the overlay, /etc/kw-overlay-test lands in /data/distros/alpine/upper", r.rc === 0 && /^overlay$/m.test(r.out) && r.out.includes(marker),
 		r.out.replace(/\n/g, " | "));
-	await a.evaluate("KW.sync({ timeout: 2000 })");
+	await syncBeforeReload(a);
 	await load(a, home);
 	r = await a.run(`${ROOT}; cat /etc/kw-overlay-test`);
 	check("overlay: /etc/kw-overlay-test survives a reload", /^overlay$/m.test(r.out) && r.out.includes(marker), r.out.replace(/\n/g, " | "));
@@ -134,18 +138,19 @@ try {
 	check("after safe mode: the changes on the data disk again", /^data$/m.test(r.out) && r.out.includes(marker), r.out.replace(/\n/g, " | "));
 
 	console.log("== 2b. a broken root: safe mode for that boot, the changes back once repaired");
-	r = await a.run("sudo rm /sbin/init; sync");
-	await a.evaluate("KW.sync({ timeout: 2000 })");
+	r = await a.run("sudo rm /sbin/init && sync");
+	check("removed the overlay's init", r.rc === 0, r.out);
+	await syncBeforeReload(a);
 	await load(a, home);
 	const scr = await a.screen();
 	check("the reload boots safe mode, with the reason", /SAFE MODE/.test(scr) && /\/sbin\/init is missing/.test(scr),
 		scr.split("\n").filter((l) => /kw-overlay|SAFE/.test(l)).join(" | "));
 	const note = await a.evaluate("(() => { const n = document.getElementById('data-safe-note'); return n.hidden ? '' : n.textContent; })()");
 	check("the page explains safe mode", /\/sbin\/init is missing/.test(note) && note.includes("/data/distros/alpine/upper") && /each boot tries them again/.test(note), note);
-	r = await a.run(`${BASE}; sudo cat /data/distros/alpine/upper/etc/kw-overlay-test; sudo rm /data/distros/alpine/upper/sbin/init; sync`);
-	check("safe mode: a tmpfs upper, the changes kept on /data", /^tmpfs$/m.test(r.out) && /^safe mode: /m.test(r.out) && r.out.includes(marker),
+	r = await a.run(`${BASE} && sudo cat /data/distros/alpine/upper/etc/kw-overlay-test && sudo rm /data/distros/alpine/upper/sbin/init && sync`);
+	check("safe mode: a tmpfs upper, the changes kept on /data", r.rc === 0 && /^tmpfs$/m.test(r.out) && /^safe mode: /m.test(r.out) && r.out.includes(marker),
 		r.out.replace(/\n/g, " | "));
-	await a.evaluate("KW.sync({ timeout: 2000 })");
+	await syncBeforeReload(a);
 	await load(a, home);
 	r = await a.run(`${MOUNT}; ${BASE}; cat /etc/kw-overlay-test`); // step 3 uses the mount
 	check("after the repair: the changes on the data disk again", /^data$/m.test(r.out) && r.out.includes(marker), r.out.replace(/\n/g, " | "));
@@ -155,7 +160,7 @@ try {
 		await load(a, `${base}?distro=debian`);
 		r = await a.run(`cat /usr/lib/kw-distro; ${BASE}; cat /etc/kw-overlay-test 2>&1 | head -1; echo deb-${marker} | sudo tee /etc/kw-overlay-test-debian >/dev/null; sync`);
 		check("debian: its own upper, Alpine's change not there", /^debian$/m.test(r.out) && /^data$/m.test(r.out) && !r.out.includes(`\n${marker}`), r.out.replace(/\n/g, " | "));
-		await a.evaluate("KW.sync({ timeout: 2000 })");
+		await syncBeforeReload(a);
 		await load(a, `${base}?distro=debian`);
 		r = await a.run("cat /etc/kw-overlay-test-debian; ls /data/distros | tr '\\n' ' '; echo");
 		check("debian: its change survives a reload, /data/distros has both", r.out.includes(`deb-${marker}`) && /alpine debian/.test(r.out), r.out.replace(/\n/g, " | "));
@@ -178,11 +183,12 @@ try {
 		check("second tab: Settings' Storage says why", /No data disk: open in another tab/.test(chk), chk);
 		r = await b.run(`${BASE}; grep -c ' /data ' /proc/mounts; sudo findfs LABEL=kwdata || echo none`);
 		check("second tab: a tmpfs upper, no /data, no kwdata disk", /^tmpfs$/m.test(r.out) && /^0$/m.test(r.out) && /^none$/m.test(r.out), r.out.replace(/\n/g, " | "));
+		b.assertNoExceptions();
 	} finally {
 		await b.close();
 	}
 	r = await a.run("ls /mnt/kwdata");
-	check("first tab is unaffected", r.out.includes("marker.txt"), r.out.replace(/\n/g, " "));
+	check("first tab is unaffected", r.rc === 0 && r.out.includes("marker.txt"), r.out.replace(/\n/g, " "));
 
 	console.log("== 4. export, reset, import");
 	const before = new Set(readdirSync(downloads));
@@ -201,14 +207,14 @@ try {
 	await shell(a);
 	info = await diskInfo(a);
 	r = await a.run(`${MOUNT} && ls /mnt/kwdata`);
-	check("reset: a fresh disk from the template", info.seeded && !r.out.includes("marker.txt"), r.out.replace(/\n/g, " "));
+	check("reset: a fresh disk from the template", r.rc === 0 && info.seeded && !r.out.includes("marker.txt"), r.out.replace(/\n/g, " "));
 	if (file) {
 		const b64 = readFileSync(path.join(downloads, file)).toString("base64");
 		await a.evaluate(`KW.importData(Uint8Array.from(atob(${JSON.stringify(b64)}), (c) => c.charCodeAt(0)))`).catch(() => {});
 		await sleep(500);
 		await shell(a);
 		r = await a.run(`${MOUNT} && cat /mnt/kwdata/marker.txt && md5sum /mnt/kwdata/big | cut -d' ' -f1`);
-		check("import restores the exported disk", r.out.includes(marker) && r.out.includes(md5), r.out.replace(/\n/g, " | "));
+		check("import restores the exported disk", r.rc === 0 && r.out.includes(marker) && r.out.includes(md5), r.out.replace(/\n/g, " | "));
 	}
 
 	console.log("== 5. ?data=0");
@@ -216,6 +222,7 @@ try {
 	info = await diskInfo(a);
 	r = await a.run("sudo findfs LABEL=kwdata || echo none");
 	check("?data=0: no data disk", info === null && /none/.test(r.out), r.out);
+	a.assertNoExceptions();
 } catch (e) {
 	check("exception", false, e.stack ?? e.message);
 } finally {

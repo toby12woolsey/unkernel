@@ -752,7 +752,9 @@ if (interactive) {
 	// "{sync}" = request a sync, "{fb=FILE}" = save the display's frame,
 	// "{save=FILE}", "{suspend=FILE}" = save a snapshot (and stop),
 	// {key=..}, {rel=..}, {btn=..}, {wheel=..}, {abs=..}, {abtn=..}, {awheel=..} = evdev input.
-	const parts = scripted.replace(/\\n/g, "\n").replace(/\^C/g, "\x03").split(/\{([\d.]+|sync|(?:fb|save|suspend|key|rel|btn|wheel|abs|abtn|awheel)=[^}]+)\}/);
+	// Split before decoding console escapes: a Windows path can contain
+	// "\\new" and braced directory names such as "{GUID}".
+	const parts = scripted.split(/\{([\d.]+|sync|(?:fb|save|suspend)=(?:[^{}]|\{[^{}]*\})+|(?:key|rel|btn|wheel|abs|abtn|awheel)=[^}]+)\}/);
 	let at = Number(opt("input-delay", "0")) * 1000;
 	parts.forEach((p, i) => {
 		if (i % 2 && p === "sync") setTimeout(requestSync, at);
@@ -761,7 +763,10 @@ if (interactive) {
 		else if (i % 2 && p.startsWith("suspend=")) setTimeout(() => void saveSnapshot(p.slice(8), true), at);
 		else if (i % 2 && /^(key|rel|btn|wheel|abs|abtn|awheel)=/.test(p)) setTimeout(() => injectInput(p), at);
 		else if (i % 2) at += Number(p) * 1000;
-		else if (p) setTimeout(() => vm.write(p), at);
+		else if (p) {
+			const text = p.replace(/\\n/g, "\n").replace(/\^C/g, "\x03");
+			setTimeout(() => vm.write(text), at);
+		}
 	});
 } else if (!process.stdin.isTTY) {
 	process.stdin.on("data", (d: Buffer) => vm.write(new Uint8Array(d)));

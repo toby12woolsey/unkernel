@@ -180,7 +180,7 @@ test("UDP flows: idle ones expire, the least recently used goes past the limit",
 	stack.close();
 });
 
-test("UDP through the direct backend: an echo via the gateway, port unreachable from a closed port", async (t) => {
+test("UDP through the direct backend: an echo via the gateway and invalid port handling", async (t) => {
 	const srv = dgram.createSocket("udp4");
 	t.after(() => srv.close());
 	srv.on("message", (m, rinfo) => srv.send(m, rinfo.port, rinfo.address));
@@ -198,6 +198,41 @@ test("UDP through the direct backend: an echo via the gateway, port unreachable 
 	assert.deepEqual(out[1]!.payload, big);
 	assert.ok(out.every((r) => r.src === gw && r.sport === port && r.dport === 5353));
 
+	// Node's connect() throws for port 0: the flow closes with the error instead.
+	let err: Error | null = null;
+	b.udp!({ host: "127.0.0.1", port: 0 }, { onMessage() {}, onClose(e) { err = e; } }).send(new Uint8Array(1));
+	assert.equal((err as { code?: string } | null)?.code, "ERR_SOCKET_BAD_PORT");
+});
+
+test("UDP through the direct backend: a socket refusal quotes the guest datagram even on hosts that drop ICMP", async (t) => {
+	const peer = dgram.createSocket("udp4");
+	t.after(() => peer.close());
+	await new Promise<void>((r) => peer.bind(0, "127.0.0.1", r));
+	const socket = dgram.createSocket("udp4");
+	t.mock.method(dgram, "createSocket", () => socket);
+	const b = directBackend();
+	const { stack, out } = mkStack(b);
+	t.after(() => { try { stack.close(); } finally { b.close!(); } });
+	const port = peer.address().port;
+	let received = false;
+	peer.once("message", () => { received = true; });
+	stack.send(udp(5354, ip4("10.0.2.2"), port, Uint8Array.of(1)));
+	await until(() => received);
+	assert.equal(out.length, 0);
+	socket.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" }));
+	assert.equal(out.length, 1);
+	assert.equal(out[0]!.icmpType, 3);
+	assert.equal(out[0]!.f[35], 3);
+	assert.equal(out[0]!.dv.getUint16(42 + 20), 5354);
+	assert.equal(out[0]!.dv.getUint16(42 + 22), port);
+	assert.equal(stack.udp.size, 0);
+});
+
+test("UDP through the direct backend: port unreachable from a closed port", async (t) => {
+	const b = directBackend();
+	const { stack, out } = mkStack(b);
+	t.after(() => { try { stack.close(); } finally { b.close!(); } });
+	const gw = ip4("10.0.2.2");
 	const closed = dgram.createSocket("udp4");
 	await new Promise<void>((r) => closed.bind(0, "127.0.0.1", r));
 	const dead = closed.address().port;
@@ -208,13 +243,26 @@ test("UDP through the direct backend: an echo via the gateway, port unreachable 
 		await new Promise((r) => setTimeout(r, 25));
 	}
 	const u = out.find((r) => r.icmpType === 3);
+	// Some Windows hosts do not surface a loopback refusal to node:dgram.
+	// Probe independently, and only skip when the raw socket also saw none.
+	if (!u && process.platform === "win32") {
+		const probe = dgram.createSocket("udp4");
+		t.after(() => probe.close());
+		let failure: NodeJS.ErrnoException | undefined;
+		probe.on("error", (e) => { failure = e; });
+		await new Promise<void>((resolve, reject) => {
+			probe.connect(dead, "127.0.0.1", (err?: Error) => err ? reject(err) : resolve());
+		});
+		assert.notEqual(probe.address().port, dead, "probe must not bind the destination port");
+		for (let i = 0; i < 20 && !failure; i++) {
+			await new Promise<void>((resolve, reject) => probe.send(Uint8Array.of(1), (e) => e ? reject(e) : resolve()));
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		if (!failure) return t.skip("Windows node:dgram reported no refusal for 20 sends to a closed loopback port");
+		assert.equal(failure.code, "ECONNREFUSED");
+	}
 	assert.ok(u, "ICMP port unreachable");
 	assert.equal(u.f[35], 3);
-
-	// Node's connect() throws for port 0: the flow closes with the error instead.
-	let err: Error | null = null;
-	b.udp!({ host: "127.0.0.1", port: 0 }, { onMessage() {}, onClose(e) { err = e; } }).send(new Uint8Array(1));
-	assert.equal((err as { code?: string } | null)?.code, "ERR_SOCKET_BAD_PORT");
 });
 
 test("UDP through Wisp: a stream per flow, a packet per datagram, a refused one is port unreachable", async () => {

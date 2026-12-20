@@ -159,6 +159,9 @@ async function attachTarget(target, name, { shots } = {}) {
 	let n = 0;
 	const page = {
 		name, ws, send, evaluate, exceptions, consoleLines, on: (fn) => listeners.push(fn),
+		assertNoExceptions() {
+			if (exceptions.length) throw new Error(`${name}: uncaught page exceptions: ${exceptions.join(" | ")}`);
+		},
 		async emulate(m, { touch = false, ua } = {}) {
 			await send("Emulation.setDeviceMetricsOverride", m);
 			await send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
@@ -203,8 +206,11 @@ async function attachTarget(target, name, { shots } = {}) {
 			const t0 = performance.now();
 			await page.type(`clear; echo ${tag}-BEGIN; ${cmd}; echo ${tag}-END-$?\r`);
 			const s = await page.waitScreen(new RegExp(`^${tag}-END-\\d+`, "m"), `${tag} (${cmd})`, ms);
-			const out = s.slice(s.lastIndexOf(`${tag}-BEGIN`) + tag.length + 7, s.search(new RegExp(`^${tag}-END`, "m"))).trim();
-			const rc = Number(s.match(new RegExp(`^${tag}-END-(\\d+)`, "m"))[1]);
+			const begin = new RegExp(`^${tag}-BEGIN\\r?$`, "m").exec(s);
+			const end = new RegExp(`^${tag}-END-(\\d+)\\r?$`, "m").exec(s);
+			if (!begin || !end || end.index <= begin.index) throw new Error(`incomplete command output for ${tag}: ${s}`);
+			const out = s.slice(begin.index + begin[0].length, end.index).trim();
+			const rc = Number(end[1]);
 			return { out, rc, secs: (performance.now() - t0) / 1000 };
 		},
 		async shot(file) {

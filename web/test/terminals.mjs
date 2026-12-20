@@ -68,7 +68,8 @@ export function terminalScenarios(base) {
 			if (await page.evaluate("matchMedia('(pointer: fine)').matches"))
 				assert.equal(await page.evaluate(`term.element.clientHeight === term.rows * ${row}`), true, "viewport fits whole rows");
 			else console.log("  (no fine pointer: the whole-rows height is not checked)");
-			const { out } = await page.run("stty size");
+			const { out, rc } = await page.run("stty size");
+			assert.equal(rc, 0, "stty size succeeded");
 			assert.equal(out, await page.evaluate("term.rows + ' ' + term.cols"), "guest tty fits the grid");
 		},
 

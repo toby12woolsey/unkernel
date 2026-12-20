@@ -76,6 +76,7 @@ try {
 	try {
 		await unapproved.goto(origin + await evalCall((port) => KW.preview.url(port), guestPort));
 		await unapproved.waitFor("document.body?.textContent.includes('approve the preview')", "preview refusal");
+		unapproved.assertNoExceptions();
 	} finally {
 		await unapproved.close();
 	}
@@ -96,6 +97,7 @@ try {
 	assert.match(htop.title, /^Installs: htop$/m);
 	console.log("PASS Ubuntu launcher offers htop through APT");
 
+	page.assertNoExceptions();
 	await page.close();
 	page = await openPage("ubuntu-opfs");
 	const opfsUrl = `${origin}/?distro=ubuntu&worker=1&cpus=2&mem=512&datastore=opfs&autosuspend=0&display=0`;
@@ -122,6 +124,7 @@ try {
 		if (seeded) assert.equal(await page.evaluate("KW.vm.sync({ timeout: 15000 })"), true);
 		else assert.equal(io.stdout.trim(), "opfs-kept");
 	}
+	page.assertNoExceptions();
 	console.log("PASS Ubuntu SMP reads the OPFS data disk and keeps a file across reload");
 } finally {
 	try { await page?.close(); } finally { await server.kill(); }

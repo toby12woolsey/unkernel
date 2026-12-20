@@ -169,6 +169,34 @@ const ownerThreadTests: Array<() => void> = [];
 /** Registers `register`'s test now, or with a source on this thread (`onThread`) after the concurrent suite. */
 const ownerThread = (onThread: boolean, register: () => void) => (onThread ? void ownerThreadTests.push(register) : register());
 
+// The guest exits 1 for any failed CHECK and prints one FAIL line per
+// failure. Permit only the known scheduling misses under host load.
+function smpOk(out: string, rc: string, cpus: number): boolean {
+	const summaries = [...out.matchAll(/^kwtest: (\d+) failure\(s\)$/gm)];
+	const failures = out.split("\n").filter((line) => line.startsWith("FAIL"));
+	if (summaries.length !== 1 || Number(summaries[0]![1]) !== failures.length) return false;
+	if (rc.trim() !== (failures.length ? "1" : "0")) return false;
+	return failures.every((l) =>
+		new RegExp(`^FAIL move: spread: ${2 * cpus} threads started on CPU 0 ran on CPUs (0x)?[0-9a-f]+, [0-9/]+ per CPU after 1\\.2 s, \\d+ CPU changes in \\d+ fphot rounds \\(0 bad\\)$`).test(l) ||
+		/^FAIL move: a thread woken in read\(\) on a CPU a busy thread keeps: .*\(\d+ away, 0 bad, err 0\)/.test(l) ||
+		/^FAIL move: exec beside a busy thread on CPU 0: \d+ of \d+ new images started on another CPU \([0-9+]+; err 0, abnormal 0, bad 0\)$/.test(l) ||
+		/^FAIL smp: \d+ CPUs; 3 threads on CPUs (?:0x)?[0-9a-f]+: atomic add (\d+), cas (\d+), mutex (\d+) \(want \1, \2, \3\)$/.test(l));
+}
+
+test("kwtest smp: the exit code, failure count and allowed placement misses must agree", () => {
+	const clean = "kwtest: 0 failure(s)\n";
+	const failed = "kwtest: 1 failure(s)\n";
+	const placement = "FAIL smp: 4 CPUs; 3 threads on CPUs 0x1: atomic add 8, cas 8, mutex 2 (want 8, 8, 2)\n";
+	assert.ok(smpOk(clean, "0", 4));
+	assert.ok(smpOk(placement + failed, "1", 4));
+	assert.ok(!smpOk(failed, "1", 4), "missing FAIL line");
+	assert.ok(!smpOk(placement + failed, "0", 4), "exit status contradicts the report");
+	assert.ok(!smpOk(clean, "139", 4), "process crashed after reporting");
+	assert.ok(!smpOk(placement.replace("cas 8", "cas 7") + failed, "1", 4), "incorrect atomic count");
+	assert.ok(!smpOk(clean + clean, "0", 4), "duplicate summary");
+	assert.ok(!smpOk("FAIL unrelated\n" + failed, "1", 4));
+});
+
 describe("api", { concurrency: CONCURRENCY }, () => {
 	// Powering off with exit code 0 is checked by the display, data disk, jit and device tests.
 	for (const { worker, shared, name, transport } of TRANSPORTS) describe(`createKernel() with no devices, one kernel (${spec}, ${name})`, { concurrency: 1 }, () => {
@@ -400,14 +428,15 @@ console.log(stdout.trim());
 			"--input", `echo one-$((1+1))\\n{8}{suspend=${file}}{2}echo two-$((2+2))\\n{2}poweroff -f\\n`],
 		{ timeout: 150_000 }).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
 			(e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }));
-		const file = path.join(dir, "vm.snap");
+		// File names are literal, even with a braced component, ^C, or Windows' backslash before "new".
+		const file = path.join(dir, "new-{session}^C.snap");
 		writeFileSync(file, "an older snapshot");
 		const [saved, unsaved] = await Promise.all([run(file), run(path.join(dir, "missing", "vm.snap"))]);
 		assert.equal(saved.code, 0, saved.stderr);
 		assert.match(saved.stderr, /kernel exited: stopped after a snapshot/, saved.stderr);
 		assert.doesNotMatch(saved.stdout, /two-4/, "nothing runs after the suspend");
 		assert.ok(sdk.decodeSnapshot(new Uint8Array(readFileSync(file))).memory.byteLength > 0, "the snapshot replaced the older file");
-		assert.deepEqual(readdirSync(dir), ["vm.snap"], "no temporary file is left");
+		assert.deepEqual(readdirSync(dir), [path.basename(file)], "no temporary file is left");
 		assert.equal(unsaved.code, 0, unsaved.stderr);
 		assert.match(unsaved.stderr, /snapshot failed: snapshot: not committed \(ENOENT[^\n]*the kernel runs on/, unsaved.stderr);
 		assert.match(unsaved.stdout, /two-4/, "the guest runs on and the input goes on");
@@ -591,14 +620,14 @@ console.log(stdout.trim());
 
 	test("worker mode rejects device objects (naming the spec instead)", async (t) => {
 		const disk = { size: 1 << 20, read: () => {} } as unknown as import("../js/node.ts").BlockDevice;
-		await assert.rejects(createKernel({ worker: true, disks: [{ kind: "file", path: "/nonexistent" }, disk] }), (e: Error) =>
+		await assert.rejects(createKernel({ kernel: testKernel, worker: true, disks: [{ kind: "file", path: "/nonexistent" }, disk] }), (e: Error) =>
 			e.name === "BootError" && /disks\[1\] is a BlockDevice object, which cannot cross to the worker; pass a spec instead: \{ kind: "file", path \}/.test(e.message));
-		await assert.rejects(createKernel({ worker: true, net: directBackend() }), (e: Error) =>
+		await assert.rejects(createKernel({ kernel: testKernel, worker: true, net: directBackend() }), (e: Error) =>
 			e.name === "BootError" && /net is a NetDevice or NetBackend object.*\{ kind: "net", backend: \{ kind: "direct" \} \}/.test(e.message));
 		// A spec of a kind nobody registered, and a spec that cannot be built.
-		await assert.rejects(createKernel({ worker: true, disks: [{ kind: "nope" } as never], log: () => {} }), (e: Error) =>
+		await assert.rejects(createKernel({ kernel: testKernel, worker: true, disks: [{ kind: "nope" } as never], log: () => {} }), (e: Error) =>
 			e.name === "BootError" && /disk kind "nope" is not available on this platform/.test(e.message));
-		await assert.rejects(createKernel({ worker: true, disks: [{ kind: "file", path: "/nonexistent/disk.img" }], log: () => {} }), (e: Error) =>
+		await assert.rejects(createKernel({ kernel: testKernel, worker: true, disks: [{ kind: "file", path: "/nonexistent/disk.img" }], log: () => {} }), (e: Error) =>
 			e.name === "BootError" && /disk 0 \(file\): .*ENOENT/.test(e.message));
 		// Empty or off is fine (and the boot is real).
 		const vm = await boot(t, { worker: true, disks: [], display: false, sound: false, cmdline: "console=hvc0 rdinit=/bin/true", log: () => {} });
@@ -3865,7 +3894,7 @@ console.log(stdout.trim());
 		assert.ok(fired >= 400, `fired after ${fired.toFixed(0)} ms`);
 	});
 
-	test("SMP: snapshot() of a machine busy on every CPU (saved while running, repeatedly), restored with as many CPUs; every task continues, kwtest's SMP checks pass in it and across its own snapshot, restored again; another CPU count is refused",
+	test("SMP: snapshot() of a machine busy on every CPU (saved while running, repeatedly), restored with as many CPUs; every task continues, kwtest's SMP checks run when available, restored again; another CPU count is refused",
 		{ skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, async (t) => {
 		const cpus = testCpus && testCpus > 1 ? testCpus : 4;
 		const vm = await boot(t, { cpus, vsock: false, log: () => {} });
@@ -3943,34 +3972,25 @@ console.log(stdout.trim());
 
 		// kwtest's SMP checks in the restored machine (they need idle CPUs: the counters end), then across a
 		// snapshot of it (threads on several CPUs: exclusives, futexes, moves; 5 s on 4 CPUs), restored again.
-		// Where the threads ran and whether a woken or exec'd task moved race with the host's load (testing.md),
-		// so those checks may fail under a busy test run, but only as placement misses (one CPU held none of the spread
-		// threads at the midpoint; across the snapshot they may not run in their 2 s at all): no failed call (err 0),
-		// every exec'd child exited with its CPU (abnormal 0), nothing read wrong (bad 0). Every count and every
-		// other check must hold.
-		const smpOk = (out: string) => out.split("\n").filter((l) => l.startsWith("FAIL")).every((l) =>
-			new RegExp(`^FAIL move: spread: ${2 * cpus} threads started on CPU 0 ran on CPUs (0x)?[0-9a-f]+, [0-9/]+ per CPU after 1\\.2 s, \\d+ CPU changes in \\d+ fphot rounds \\(0 bad\\)$`).test(l) ||
-			/^FAIL move: a thread woken in read\(\) on a CPU a busy thread keeps: .*\(\d+ away, 0 bad, err 0\)/.test(l) ||
-			/^FAIL move: exec beside a busy thread on CPU 0: \d+ of \d+ new images started on another CPU \([0-9+]+; err 0, abnormal 0, bad 0\)$/.test(l) ||
-			/^FAIL smp: .* atomic add (\d+), cas (\d+), mutex (\d+) \(want \1, \2, \3\)$/.test(l));
 		await sh2("pkill -f 'n % 50'; pkill yes; sleep 0.5");
 		// A release bundle (KW_RELEASE=1, the release's package test) has no kwtest: only base-test.cpio does.
 		const hasKwtest = (await sh2("command -v kwtest >/dev/null && echo yes; true")).trim() === "yes";
 		if (hasKwtest) {
-			const smpRun = await sh2("kwtest smp 2>&1 | grep -v '^ok'", 240000);
-			assert.ok(/kwtest: \d+ failure\(s\)/.test(smpRun) && smpOk(smpRun), smpRun);
+			const smpRun = await sh2("kwtest smp > /tmp/smp-first.log 2>&1; echo $? > /tmp/smp-first.rc; grep -v '^ok' /tmp/smp-first.log", 240000);
+			const firstRc = await sh2("cat /tmp/smp-first.rc");
+			assert.ok(smpOk(smpRun, firstRc, cpus), `kwtest smp (exit ${firstRc.trim()}): ${smpRun}`);
 			await sh2("(kwtest smp > /tmp/smp.log 2>&1; echo $? > /tmp/smp.rc) & sleep 1");
-		} else t.diagnostic("the bundle's initramfs has no kwtest: snapshotted again without its SMP checks");
+		}
 		const snap2 = await vm2.snapshot({ stop: true });
 		assert.equal(snap2.cpus, cpus);
 		const vm3 = await boot(t, { cpus, vsock: false, restore: snap2, log: () => {} });
 		const c = screen(vm3);
 		const sh3 = shell(vm3, c);
-		if (hasKwtest) {
+		await t.test("kwtest smp across restore", { skip: !hasKwtest && "the bundle has no kwtest" }, async () => {
 			const rc = await done(sh3, "/tmp/smp.rc", (o) => /^\d+$/m.test(o));
 			const smpLog = await sh3("grep -v '^ok' /tmp/smp.log");
-			assert.ok(/kwtest: \d+ failure\(s\)/.test(smpLog) && (rc.trim() === "0" || smpOk(smpLog)), `kwtest smp across the snapshot (exit ${rc.trim()}): ${smpLog}`);
-		}
+			assert.ok(smpOk(smpLog, rc, cpus), `kwtest smp across the snapshot (exit ${rc.trim()}): ${smpLog}`);
+		});
 		// A park cycle after the restore (fields: requests R done D result X ...).
 		assert.equal((await sh3("set -- $(cat /proc/kwpark); w=$(($2 + 1)); echo 1 > /proc/kwpark; " +
 			"while set -- $(cat /proc/kwpark); [ $(($4 - w)) -lt 0 ]; do usleep 10000; done; echo $6", 30000)).trim(), "0", "a park cycle after the restore");

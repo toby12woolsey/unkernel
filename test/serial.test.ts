@@ -274,9 +274,11 @@ describe("kwserial", { skip: noDriver }, () => {
 			let r;
 			for (let i = 0; i < 100; i++) {
 				r = await vm2.exec("cat", ["/tmp/park.out"]);
-				if (r.exitCode === 0) break;
+				// fopen creates the file before fclose flushes the two result lines.
+				if (r.exitCode === 0 && r.stdout.endsWith("\n") && r.stdout.includes("\nwrite ")) break;
 				await sleep(100);
 			}
+			assert.equal(r!.exitCode, 0, r!.stderr);
 			assert.equal(r!.stdout, "read 0 -\nwrite -1 I/O error\n");
 			assert.equal(await trouble(vm2), "");
 		} finally {

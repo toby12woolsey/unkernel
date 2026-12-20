@@ -29,15 +29,12 @@ async function withPage(env, fn, query = "") {
 	let page;
 	try {
 		page = await openPage(`net-${port}`);
-		page.on((msg) => {
-			if (msg.method === "Runtime.exceptionThrown") console.error("  [exception]", msg.params.exceptionDetails.exception?.description);
-		});
 		await page.goto(`http://127.0.0.1:${port}/?distro=alpine${query ? `&${query}` : ""}`);
 		await page.waitScreen(PROMPT, "shell prompt", 180000);
 		await fn({ run: page.run, hostLog: async () => page.consoleLines.join("\n") });
+		page.assertNoExceptions();
 	} finally {
-		await page?.close();
-		await server.kill();
+		try { await page?.close(); } finally { await server.kill(); }
 	}
 }
 
@@ -54,7 +51,7 @@ if (only.includes("wisp")) await attempt("wisp", async () => {
 	console.log("== Wisp");
 	await withPage({}, async ({ run, hostLog }) => {
 		let r = await run("ip -4 -o addr show eth0 | awk '{print $4}'; cat /etc/resolv.conf");
-		check("dhcp", /10\.0\.2\.15\/24/.test(r.out) && /nameserver 10\.0\.2\.3/.test(r.out), r.out.replace(/\n/g, " | "));
+		check("dhcp", r.rc === 0 && /10\.0\.2\.15\/24/.test(r.out) && /nameserver 10\.0\.2\.3/.test(r.out), r.out.replace(/\n/g, " | "));
 		r = await run("(set -o pipefail && sudo apk update 2>&1 | tail -1)", 300000);
 		check("apk update", r.rc === 0 && /OK: \d+ distinct packages/.test(r.out), `${r.out} (${r.secs.toFixed(1)} s)`);
 		check("wisp server chosen", /wisp connected: \S+/.test(await hostLog()), (await hostLog()).match(/wisp connected: [^\n]*/)?.[0] ?? "no log line");
@@ -72,7 +69,7 @@ if (only.includes("wisp")) await attempt("wisp", async () => {
 		check("large download", r.rc === 0 && Number.isSafeInteger(bytes) && bytes > 1e6,
 			`wget pipeline exit ${r.rc}; ${(bytes / 1048576).toFixed(1)} MiB in ${r.secs.toFixed(1)} s`);
 		r = await run("wget -q -T 10 -O- http://nonexistent.invalid/ 2>&1", 60000);
-		check("unresolvable name fails", r.rc !== 0 && r.secs < 30, `${r.out} (${r.secs.toFixed(1)} s)`);
+		check("unresolvable name fails", r.rc === 1 && r.secs < 30, `wget exit ${r.rc}: ${r.out} (${r.secs.toFixed(1)} s)`);
 	});
 });
 
@@ -82,7 +79,7 @@ if (only.includes("nonet")) await attempt("nonet", async () => {
 		const link = await run("test ! -e /sys/class/net/eth0");
 		check("no guest eth0", link.rc === 0, link.out);
 		const r = await run("wget -q -T 5 -O- http://example.com 2>&1", 60000);
-		check("wget fails fast without network", r.rc !== 0 && r.secs < 20, `${r.out} (${r.secs.toFixed(1)} s)`);
+		check("wget fails fast without network", r.rc === 1 && r.secs < 20, `wget exit ${r.rc}: ${r.out} (${r.secs.toFixed(1)} s)`);
 	}, "wisp=0");
 });
 
