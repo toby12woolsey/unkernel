@@ -3904,11 +3904,13 @@ console.log(stdout.trim());
 		const sh = shell(vm, a);
 		// A counter per CPU and one more (busy in user mode), a pipe pair, and a reader blocked opening a fifo.
 		// Each value replaces the file by a rename: a shell's read takes a byte at a time and could mix two values.
-		await sh(`for i in $(seq 0 ${cpus}); do sh -c "n=0; while :; do n=\\$((n+1)); [ \\$((n % 50)) = 0 ] && echo \\$n > /tmp/c.$i.t && mv /tmp/c.$i.t /tmp/c.$i; done" & done; ` +
-			"yes | sh -c 'n=0; while read l; do n=$((n+1)); [ $((n % 200)) = 0 ] && echo $n > /tmp/pipe.t && mv /tmp/pipe.t /tmp/pipe; done' & " +
+		await sh(`counters=; for i in $(seq 0 ${cpus}); do sh -c 'n=0; while :; do n=$((n+1)); [ $((n % 50)) = 0 ] || continue; ` +
+			"echo $n > /tmp/c.$1.t && mv /tmp/c.$1.t /tmp/c.$1 || exit 1; [ ! -e /tmp/stop ] || exit 0; done' sh $i & counters=\"$counters $!\"; done; " +
+			"yes | sh -c 'n=0; while read l; do n=$((n+1)); [ $((n % 200)) = 0 ] || continue; " +
+			"echo $n > /tmp/pipe.t && mv /tmp/pipe.t /tmp/pipe || exit 1; [ ! -e /tmp/stop ] || exit 0; done; exit 1' & reader=$!; " +
 			"mkfifo /tmp/ff; (read x < /tmp/ff; echo \"fifo-$x\" > /tmp/ffout) & sleep 0.5");
 		// Wait until the counters' tasks have run on every CPU (field 39 of /proc/PID/stat).
-		const onCpus = (s: (cmd: string) => Promise<string>) => s("for p in $(pgrep -f 'n % 50'); do cut -d' ' -f39 /proc/$p/stat; done | sort -un | tr '\\n' ' '")
+		const onCpus = (s: (cmd: string) => Promise<string>) => s("for p in $counters; do cut -d' ' -f39 /proc/$p/stat; done | sort -un | tr '\\n' ' '")
 			.then((o) => o.trim().split(/\s+/).filter(Boolean));
 		const everyCpu = async (s: (cmd: string) => Promise<string>, label: string) => {
 			for (let i = 0; ; i++) {
@@ -3972,7 +3974,10 @@ console.log(stdout.trim());
 
 		// kwtest's SMP checks in the restored machine (they need idle CPUs: the counters end), then across a
 		// snapshot of it (threads on several CPUs: exclusives, futexes, moves; 5 s on 4 CPUs), restored again.
-		await sh2("pkill -f 'n % 50'; pkill yes; sleep 0.5");
+		// Killing yes leaves the reader draining the pipe and forking mv. Finish each
+		// rename and reap the jobs in the restored shell before taking the next snapshot.
+		const stopped = await sh2(": > /tmp/stop; for p in $counters $reader; do wait $p && echo stopped-$p; done");
+		assert.equal(new Set(stopped.trim().split("\n").filter((l) => /^stopped-\d+$/.test(l))).size, cpus + 2, stopped);
 		// A release bundle (KW_RELEASE=1, the release's package test) has no kwtest: only base-test.cpio does.
 		const hasKwtest = (await sh2("command -v kwtest >/dev/null && echo yes; true")).trim() === "yes";
 		if (hasKwtest) {

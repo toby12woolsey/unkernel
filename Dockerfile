@@ -156,8 +156,11 @@ RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
       test/tailscale-crypto.test.ts test/tailscale-noise.test.ts test/tailscale-wireguard.test.ts \
       test/tailscale-client.test.ts test/tailscale-control.test.ts test/tailscale-derp.test.ts test/tailscale-h2.test.ts \
       test/tailscale-guest.test.ts test/tailscale-exit.test.ts \
- && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty \
- && UNKERNEL_TEST_CONCURRENCY=2 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
+ && pnpm test:net && pnpm test:http && pnpm test:ws && pnpm test:tty
+# Give the four-CPU restore test the builder to itself. Wait for the parallel
+# Zig/QEMU stage and run one API test at a time, keeping all guest CPUs.
+COPY --from=cpu-checks /tmp/cpu-results.txt /tmp/cpu-results.txt
+RUN UNKERNEL_TEST_CONCURRENCY=1 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
 RUN node --test --test-concurrency=1 test/profile.test.ts test/serial.test.ts test/usb.test.ts test/bluetooth.test.ts
 # The kernel's checks on the bundle, as the release workflow runs them:
 # kwtest (vfork parking among them) and abitest on one CPU and on two.
@@ -187,7 +190,7 @@ ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
 COPY --from=build /src/web/.output/ ./
 COPY --from=erofs-verification /proof/erofs-results.txt /tmp/erofs-results.txt
 COPY --from=checks /tmp/recheck-results.txt /tmp/recheck-results.txt
-COPY --from=cpu-checks /tmp/cpu-results.txt /tmp/cpu-results.txt
+COPY --from=checks /tmp/cpu-results.txt /tmp/cpu-results.txt
 COPY --from=erofs-kbuild /tmp/kbuild-results.txt /tmp/kbuild-results.txt
 USER node
 EXPOSE 3000
