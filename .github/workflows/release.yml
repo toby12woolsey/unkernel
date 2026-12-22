@@ -365,18 +365,20 @@ jobs:
 
       - name: kwtest (SMP, 2 CPUs)
         run: |
-          node js/cli.ts --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+          node js/cli.ts --timeout 900 --cpus 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
             --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
           grep -q 'kwtest: 0 failure(s)' kwtest.log
+          grep -q 'nr_cpu_ids=2\.' kwtest.log # on one CPU the SMP checks skip and pass
 
       # The arm64 user ABI without a libc (guest/src/test/abitest.c), on the
       # UP kernel and on the SMP kernel with 2 CPUs.
       - name: abitest (UP, SMP)
         run: |
           for cpus in 1 2; do
-            node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+            node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
               --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee abitest.log
             grep -q 'abitest: 0 failure(s)' abitest.log
+            [ "$cpus" = 1 ] || grep -q "nr_cpu_ids=$cpus\." abitest.log
           done
 
       - name: Typecheck
