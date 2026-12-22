@@ -61,7 +61,7 @@ ENV PATH="/usr/lib/llvm-14/bin:$PATH"
 # failing lowering fails the checks instead of skipping that mode.
 COPY kernel/build.sh /tmp/kernel-build.sh
 RUN set -eux; \
-    eval "$(grep -E '^BINARYEN_(VERSION|SHA256_(x86_64|aarch64))=[0-9a-f]+$' /tmp/kernel-build.sh)"; \
+    eval "$(grep -E '^BINARYEN_(VERSION|SHA256_(x86_64|aarch64))=[0-9a-f.]+$' /tmp/kernel-build.sh)"; \
     arch="$(uname -m)"; \
     case "$arch" in \
       x86_64) sum="$BINARYEN_SHA256_x86_64" ;; \
