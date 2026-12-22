@@ -14,8 +14,8 @@
 // with the opening one's (a mismatch is fetched again with `cache:
 // "reload"`). So: the file as it is, whatever the query (erofs compresses inside; never
 // content-encoded, so a 200's Content-Length is the image's size), one range
-// per request (206 with Content-Range; a malformed or multi-range header
-// gets the whole file, which the RFC allows), 416 for a range past the end,
+// per GET (206 with Content-Range; a malformed or multi-range header gets
+// the whole file, which the RFC allows, as does a HEAD), 416 for a range past the end,
 // the same strong ETag on every response for an image, 200 and 206 alike
 // (the SDK refuses a response whose ETag or total size differs from the
 // opening one's, instead of mixing two images), caching allowed (never
@@ -96,9 +96,9 @@ export function distroReply(file: string | null, name: string, method: string, h
 	if (inm && matches(inm, etag)) return { status: 304, headers };
 	let status = 200, start = 0, end = size - 1;
 	const range = header("range"), ifRange = header("if-range");
-	if (range && (!ifRange || ifRange.trim() === etag)) {
+	if (range && method === "GET" && (!ifRange || ifRange.trim() === etag)) {
 		const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-		if (m && (m[1] || m[2])) {
+		if (m && (m[1] || m[2]) && !(m[1] && m[2] && Number(m[2]) < Number(m[1]))) {
 			if (m[1]) {
 				start = Number(m[1]);
 				end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;

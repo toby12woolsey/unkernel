@@ -6,6 +6,7 @@
 // WebSocket and fetch, and Playwright's cached Chromium if there is one
 // (--chrome PATH or CHROME= otherwise).
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -40,6 +41,10 @@ export function findChrome() {
  */
 export async function startServer({ port, host, dev = flag("dev"), env = {}, output = path.join(webDir, ".output") }) {
 	const entry = path.join(output, "server/index.mjs");
+	// A server left on the port would answer below in place of this one.
+	const probe = createServer();
+	await new Promise((resolve, reject) => probe.once("error", reject).listen(port, "127.0.0.1", resolve));
+	await new Promise((r) => probe.close(r));
 	let child;
 	const stdio = ["ignore", verbose ? "inherit" : "ignore", "inherit"];
 	const allEnv = { ...process.env, ...env };
@@ -51,6 +56,9 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
 		child = spawn(process.execPath, [entry], { cwd: webDir, stdio, env: { ...allEnv, PORT: String(port), ...(host ? { NITRO_HOST: host } : {}) } });
 	}
 	const exited = new Promise((r) => child.once("exit", r));
+	const stop = () => child.kill();
+	process.once("exit", stop); // also after an uncaught error
+	void exited.then(() => process.off("exit", stop));
 	const deadline = performance.now() + 30000;
 	for (;;) {
 		if (child.exitCode !== null || child.signalCode !== null)
@@ -86,9 +94,12 @@ export async function openPage(name, { shots, profile } = {}) {
 		"--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", `--remote-debugging-port=${dport}`,
 		`--user-data-dir=${profile}`, "about:blank",
 	], { stdio: ["ignore", "ignore", "pipe"] });
+	let failed;
+	chrome.once("error", (e) => { failed = e; });
 	let target;
 	for (let i = 0; i < 100 && !target; i++) {
 		await sleep(100);
+		if (failed) throw new Error(`cannot start the browser (${failed.message}): set CHROME to a Chromium`);
 		try { target = (await (await fetch(`http://127.0.0.1:${dport}/json/list`)).json()).find((t) => t.type === "page"); } catch {}
 	}
 	if (!target) { chrome.kill(); throw new Error("chrome did not start"); }
