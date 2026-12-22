@@ -215,6 +215,19 @@ test("body until EOF", async () => {
 	assert.equal(await res.text(), "first second third");
 });
 
+test("HEAD and 304 keep the Content-Length of the body they do not send, as fetch() does; a chunked body has none", async () => {
+	for (const [method, status, extra, want] of [["HEAD", 200, "Content-Length: 1234\r\n", "1234"], ["GET", 304, "Content-Length: 99\r\n", "99"],
+		["GET", 200, "Content-Length: 9\r\nTransfer-Encoding: chunked\r\n", null]] as const) {
+		const f = fake(async (c) => {
+			await c.head();
+			c.send(`HTTP/1.1 ${status} Whatever\r\n${extra}\r\n${want === null ? "0\r\n\r\n" : ""}`);
+		});
+		const res = await fetchOver(f.connect, "http://localhost:8000/", { method });
+		assert.equal(res.headers.get("content-length"), want, `${method} ${status}`);
+		assert.equal(await res.text(), "");
+	}
+});
+
 test("no body for HEAD, 204 and 304; 205 too", async () => {
 	for (const [method, status, extra] of [["HEAD", 200, "Content-Length: 1234\r\n"], ["GET", 204, ""], ["GET", 304, "Content-Length: 99\r\n"], ["GET", 205, ""]] as const) {
 		// No end(): the client must not wait for a body.

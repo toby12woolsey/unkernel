@@ -320,7 +320,7 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
 	try {
 		for (const [name, value] of res.headers) {
 			if (SKIP_RESPONSE.has(name) || connectionTokens.has(name)) continue;
-			if (name === "content-length" && body.kind !== "length") continue;
+			if (name === "content-length" && (body.kind === "chunked" || body.kind === "eof")) continue;
 			headers.append(name, value);
 		}
 	} catch {
