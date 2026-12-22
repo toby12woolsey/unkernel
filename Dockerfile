@@ -114,13 +114,15 @@ RUN npm install --global pnpm@12.14.0 \
 # the release.
 COPY --from=guest-base /src/vendor/build/initramfs/ vendor/build/initramfs/
 ARG KW_BUNDLE_URL=""
-ARG KW_BUNDLE_SHA256=14b1f7802785e0ecb54d9e82c679fe5cbec55dc14d1ba37f5f1b0bc277ce30cf
+ARG KW_ALLOW_STALE_KERNEL=""
+ARG KW_BUNDLE_SHA256=8eb2ad43a8d5d4c4ef6f238cf70349b52f89681ce311ed71573dc8f087118983
 RUN set -eu; \
     release=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6; \
     fetch() { curl -fsSL --retry 3 "$1" -o "$2"; printf '%s  %s\n' "$3" "$2" | sha256sum -c -; }; \
     mkdir -p vendor/build/bundle vendor/build/distro vendor/build/gl-wasm vendor/build/vk; \
     if [ -n "$KW_BUNDLE_URL" ]; then fetch "$KW_BUNDLE_URL" /tmp/kernel.wasm "$KW_BUNDLE_SHA256"; \
-    else cp kernel/prebuilt/unkernel.wasm /tmp/kernel.wasm; \
+    else node kernel/prebuilt/sources.mjs; \
+      cp kernel/prebuilt/unkernel.wasm /tmp/kernel.wasm; \
       printf '%s  %s\n' "$KW_BUNDLE_SHA256" /tmp/kernel.wasm | sha256sum -c -; fi; \
     node .erofs-verification/rebundle.mjs /tmp/kernel.wasm vendor/build/initramfs/base.cpio vendor/build/bundle/unkernel.wasm; \
     fetch "$release/alpine.erofs" vendor/build/distro/alpine.erofs 562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc; \

@@ -26,10 +26,10 @@ repository alone.
 
 | | |
 | --- | --- |
-| SHA-256 | `14b1f7802785e0ecb54d9e82c679fe5cbec55dc14d1ba37f5f1b0bc277ce30cf` (13,406,280 bytes), the Dockerfile's `KW_BUNDLE_SHA256` |
-| Build id | `#99f5395d8814` (banner: `Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 ..., LLD 22.1.8 ...) #99f5395d8814`) |
-| UP kernel | the first 9,507,221 bytes, SHA-256 `d525cd22de2ee0922f624e2b67a6ce99bdae36724c53c3ff328df82a86f50e66` |
-| Toolchain | clang 22.1.8 (conda-forge build), wasm-ld from LLVM 22.1.8 with `patches/llvm/`, Zig 0.16.0, Binaryen 133 |
+| SHA-256 | `8eb2ad43a8d5d4c4ef6f238cf70349b52f89681ce311ed71573dc8f087118983` (13,454,088 bytes), the Dockerfile's `KW_BUNDLE_SHA256` |
+| Build id | `#0bb6594a2bde` (banner: `Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 ..., LLD 22.1.8 ...) #0bb6594a2bde`) |
+| UP kernel | the first 9,506,122 bytes, SHA-256 `61ff4f89b5d1862119538357ad7bc6b8845296e3fbfffc99e1490d74c23a2e5f` |
+| Toolchain | clang 22.1.8 (conda-forge build), wasm-ld from LLVM 22.1.8 with `patches/llvm/`, Zig 0.16.0, Binaryen 134.a |
 
 `strings kernel/prebuilt/unkernel.wasm | grep -m1 'Linux version'` prints
 the banner. Its build id is a hash of everything the kernel is built from
@@ -42,7 +42,11 @@ the banner. Its build id is a hash of everything the kernel is built from
 
 A kernel build prints the id of the tree first (`kernel stamps: #...`).
 When it differs from the bundle's, the image runs an older kernel than the
-tree.
+tree. `sources.json` holds digests of the repository's part of these
+sources as they were for this bundle, and the pinned versions of Linux,
+LLVM, Binaryen and Zig. The Docker build compares them (`node
+kernel/prebuilt/sources.mjs`) and stops if any has changed; the build
+argument `KW_ALLOW_STALE_KERNEL=1` makes that a warning.
 
 ## Rebuilding it
 
@@ -56,12 +60,13 @@ KW_RELEASE=1 KW_SMP=1 kernel/build.sh base      # vendor/build/bundle/unkernel.w
 ```
 
 Check it as the image will (.agents/testing.md). Each command should print
-`kwtest: 0 failure(s)` or `abitest: 0 failure(s)` and exit 0:
+`kwtest: 0 failure(s)` or `abitest: 0 failure(s)` and exit 0, and on two CPUs
+the boot log says `nr_cpu_ids=2`:
 
 ```sh
 for n in 1 2; do
   for t in kwtest abitest; do
-    node js/cli.ts --smp $n --initrd base-test --append "console=hvc0 rdinit=/usr/bin/$t" </dev/null
+    node js/cli.ts --cpus $n --initrd base-test --append "console=hvc0 rdinit=/usr/bin/$t" </dev/null
   done
 done
 ```
@@ -71,8 +76,9 @@ Also run the image's selection of API tests (the `checks` stage in the
 Then, in one commit:
 
 1. Copy `vendor/build/bundle/unkernel.wasm` here.
-2. Set `KW_BUNDLE_SHA256` in the `Dockerfile` to its SHA-256.
-3. Update the table above.
+2. Run `node kernel/prebuilt/sources.mjs --write`.
+3. Set `KW_BUNDLE_SHA256` in the `Dockerfile` to its SHA-256.
+4. Update the table above and the length in the command below.
 
 `rebundle.mjs` refuses a bundle whose SMP patch does not match its kernel.
 
@@ -87,7 +93,7 @@ byte. After a rebuild with that toolchain from the commit that last changed
 this file, this command prints nothing:
 
 ```sh
-head -c 9507221 kernel/prebuilt/unkernel.wasm | cmp - vendor/build/kernel/vmlinux32.wasm
+head -c 9506122 kernel/prebuilt/unkernel.wasm | cmp - vendor/build/kernel/vmlinux32.wasm
 ```
 
 ## License

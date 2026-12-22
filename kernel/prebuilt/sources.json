@@ -1,0 +1,17 @@
+{
+  "bundle": "8eb2ad43a8d5d4c4ef6f238cf70349b52f89681ce311ed71573dc8f087118983",
+  "sources": {
+    "src": "e8955f8d096733ddc8dc48390997e40d5cb84a55a5929fea59d0d496cd6d72f0",
+    "include": "00355c418789d0bcfd2f68f6a96a89ec7f234c34bd3b6428e67c79e1abba3081",
+    "build.zig": "7e47f0b967683f458f2f4157d404fdd96ad18dfb49ec09ed983b5ac5d06f14c9",
+    "build.zig.zon": "8082e931b7f58e1a99847594b1b5e028ab60773014f1b4cce87d5f88e5d2f309",
+    "kernel/patches": "a6b3035ef73a02ce5e2c99d47b0a174e08b29c0f04aab8b7d24fbba1a71d9a83",
+    "kernel/tools/fake-llvm": "a7909aea3a5e3a9acf5d25bfb978135334923fe1b486fc1701d215bcaa741b80"
+  },
+  "tools": {
+    "LINUX_BASE": "5c986616994475d0e5f56f22dfddd2fadcd2c07b",
+    "LLVM_COMMIT": "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1",
+    "BINARYEN_VERSION": "134.a",
+    "ZIG_VERSION": "0.16.0"
+  }
+}
