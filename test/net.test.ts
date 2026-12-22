@@ -376,6 +376,43 @@ test("fetchRoutes: a function route that throws sends a 503 and serves the next 
 	assert.deepEqual(got.match(/HTTP\/1\.1 \d+/g), ["HTTP/1.1 503", "HTTP/1.1 200"]);
 });
 
+test("fetchRoutes: a function route's own headers reach the guest (Location, Set-Cookie), without its framing; a string route sends a fixed list", async () => {
+	const get = async (fr: NetBackend, path: string) => {
+		const [host] = await fr.lookup("mirror.test");
+		let out = "";
+		await new Promise<void>((done) => {
+			const c = fr.connect({ host: host!, port: 80 }, {
+				onConnect: () => c.write(new TextEncoder().encode(`GET ${path} HTTP/1.1\r\nHost: mirror.test\r\nConnection: close\r\n\r\n`)),
+				onData: (b) => { out += new TextDecoder().decode(b); },
+				onEnd() {}, onDrain() {}, onClose: () => done(),
+			});
+		});
+		return out.slice(0, out.indexOf("\r\n\r\n")).toLowerCase().split("\r\n");
+	};
+	const own = fetchRoutes(undefined, {
+		"mirror.test": (req) => {
+			if (new URL(req.url).pathname === "/old") return Response.redirect("http://mirror.test/new", 302);
+			const headers = new Headers({ "X-Mine": "1", "Cache-Control": "no-store", Connection: "upgrade", "Transfer-Encoding": "gzip", "Content-Encoding": "gzip", "Content-Length": "99" });
+			headers.append("Set-Cookie", "a=1");
+			headers.append("Set-Cookie", "b=2");
+			return new Response("decoded", { headers });
+		},
+	});
+	const redirect = await get(own, "/old");
+	assert.equal(redirect[0], "http/1.1 302 found");
+	assert.ok(redirect.includes("location: http://mirror.test/new"), redirect.join("\n"));
+	const page = await get(own, "/new");
+	for (const h of ["x-mine: 1", "cache-control: no-store", "set-cookie: a=1", "set-cookie: b=2", "connection: close", "transfer-encoding: chunked"]) assert.ok(page.includes(h), `${h} in\n${page.join("\n")}`);
+	assert.equal(page.filter((h) => /^(connection|transfer-encoding|content-encoding|content-length):/.test(h)).length, 2, page.join("\n"));
+	const real = globalThis.fetch;
+	globalThis.fetch = async () => new Response("x", { headers: { ETag: "e", "Set-Cookie": "a=1" } });
+	try {
+		const list = await get(fetchRoutes(undefined, { "mirror.test": "https://example.invalid" }), "/");
+		assert.ok(list.includes("etag: e"));
+		assert.ok(!list.some((h) => h.startsWith("set-cookie")));
+	} finally { globalThis.fetch = real; }
+});
+
 test("fetchRoutes: closing the backend from a function route aborts its request", async () => {
 	let signal: AbortSignal | undefined;
 	const fr = fetchRoutes(undefined, {

@@ -2418,7 +2418,9 @@ parts that are easy to get wrong.
   pipelined requests answered in order) that answers with `fetch()`: a
   string route rewrites the prefix (`http://HOST/p` to `BASE/p`) and
   forwards only Range, If-Range, If-Modified-Since and If-None-Match, a
-  function route gets a `Request`. Other ports on those addresses (https)
+  function route gets a `Request` (its response's headers go to the
+  guest, but for hop-by-hop ones, the framing and Content-Encoding).
+  Other ports on those addresses (https)
   go to `inner` by the route's name (refused without an `inner`), UDP to
   them is refused, and everything else goes to `inner` (`udp` only when
   `inner` has it). In a browser the target's CORS must allow those

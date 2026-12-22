@@ -36,10 +36,12 @@ export interface FetchRoutesBackend extends NetBackend {
 
 /** Request headers a string route forwards (in a browser the target's CORS must allow them). */
 const FORWARD_HEADERS = ["range", "if-range", "if-modified-since", "if-none-match"];
-/** Response headers copied into the answer (besides the length and framing). */
+/** Response headers of a string route copied into the answer (besides the length and framing). */
 const COPY_HEADERS = ["Content-Range", "ETag", "Last-Modified", "Accept-Ranges", "Content-Type"];
 /** Guest headers not passed to a function route. */
 const HOP_HEADERS = new Set(["host", "connection", "keep-alive", "transfer-encoding", "content-length", "upgrade", "proxy-connection", "te"]);
+/** Headers of a function route's response not copied: hop-by-hop, the length and framing (made here), and the coding fetch() has undone. */
+const OWN_HEADERS = new Set([...HOP_HEADERS, "trailer", "content-encoding"]);
 
 const ROUTE_BASE = (198 << 24 | 51 << 16 | 100 << 8) >>> 0;
 const MAX_ROUTES = 254;
@@ -235,10 +237,12 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 			let head = `HTTP/1.1 ${status} ${res.statusText || REASONS[status] || ""}\r\n`;
 			if (len !== null && coding === null && status !== 204 && status !== 304) head += `Content-Length: ${len}\r\n`;
 			else if (chunked) head += "Transfer-Encoding: chunked\r\n";
-			for (const h of COPY_HEADERS) {
-				const v = res.headers.get(h);
-				if (v !== null) head += `${h}: ${v}\r\n`;
-			}
+			if (typeof route === "string") {
+				for (const h of COPY_HEADERS) {
+					const v = res.headers.get(h);
+					if (v !== null) head += `${h}: ${v}\r\n`;
+				}
+			} else for (const [h, v] of res.headers) if (!OWN_HEADERS.has(h)) head += `${h}: ${v}\r\n`;
 			head += `Connection: ${req.close ? "close" : "keep-alive"}\r\n\r\n`;
 			emit(head);
 			if (noBody || !res.body) {
