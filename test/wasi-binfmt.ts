@@ -230,6 +230,11 @@ try {
 	busyChecks.push(["small requests while the guest computes", await busyRate(3000), (r) => r < 0.15]);
 	await sh("kill $(cat /tmp/w/calls.pid) $(cat /tmp/w/spin.pid)");
 	await until(quiet, 5000, "the requesting program to end");
+	// Killed right after a reply, a program's connection stops while its channel's loop is about to wait for the next
+	// request: a loop that missed the stop waits forever (about 1 kill in 40 did).
+	await sh("for i in $(seq 200); do /root/work/calls.wasm write 100000000 >/dev/null 2>&1 & sleep 0.0$((i % 5 + 3)); kill $!; wait $!; done 2>/dev/null");
+	await until(quiet, 5000, "the channels of 200 killed programs to end");
+	console.log("ok   200 programs killed between requests leave no channel behind");
 	for (const [what, r, ok] of busyChecks) {
 		if (ok(r)) console.log(`ok   busyMs, ${what}: ${r.toFixed(3)} of a thread`);
 		else {

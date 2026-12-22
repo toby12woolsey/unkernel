@@ -845,7 +845,7 @@ class Link {
 		const op = new Uint32Array(channel, CH_DATA, 1);
 		const serve = async () => {
 			let seen = 0;
-			for (;;) {
+			while (!this.stopped) {
 				const w = Atomics.waitAsync(ctl, CH_REQ, seen);
 				if (w.async) await w.value;
 				if (this.stopped) return;
