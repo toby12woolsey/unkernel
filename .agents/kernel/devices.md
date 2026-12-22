@@ -335,11 +335,15 @@ lives in virtio_transport.c, so kwvsock has its own).
 - Sends keep their order: a packet the host refuses (-EAGAIN) goes back to
   the head of the queue and is retried after IRQ 6 (the SDK refuses only
   through its `refuse` test hook, since credit bounds the data).
-- RX takes packets into linear skbs of at most `rx_max` (32 KiB less the
-  shared info; the host keeps every packet within it) and calls
-  `virtio_transport_recv_pkt(..., NULL)` (global mode, like virtio-vsock);
-  a failed skb allocation leaves the packet with the host and retries 10 ms
-  later.
+- RX takes packets into skbs of at most `rx_max` (32 KiB less the shared
+  info; the host keeps every packet within it) and calls
+  `virtio_transport_recv_pkt(..., NULL)` (global mode, like virtio-vsock).
+- RX must never wait for memory: host file systems run over it, so a
+  process the OOM killer chose may wait for a packet before it can exit.
+  The skb is GFP_ATOMIC, linear or, without a free order-3 run, of smaller
+  pages (GFP_NOWAIT, or linear skbs only, stall under pressure); a failed
+  allocation leaves the packet with the host and retries 10 ms later; the
+  small allocations of `virtio_transport_recv_pkt()` run with PF_MEMALLOC.
 - After a snapshot restore it resets connections (parking.md).
 - kw_defconfig: VSOCKETS, VSOCKETS_DIAG (`ss --vsock`), KWVSOCK, not
   VSOCKETS_LOOPBACK.
@@ -772,6 +776,12 @@ mode with CACHE_WRITEBACK (mmap, loose, fscache, or a bitmask with that
 bit): the CACHE_META getattr path skips the flush of dirty pages and a
 refresh rewrites the inode from the server, which could truncate pending
 writes.
+
+The patch `9p: do not wait for the server when memory reclaim drops a fid`
+clunks from a work item what reclaim (PF_MEMALLOC) drops with a dentry.
+Otherwise kswapd, or any task that allocates, waits in the shrinker for an
+answer that kwvsock may need that very task, its socket lock or its memory
+to receive: every vsock connection then hangs for good.
 
 kw_defconfig: NETWORK_FILESYSTEMS (the menu that holds 9P_FS; nothing else
 in it is on), NET_9P (selects NETFS_SUPPORT), NET_9P_FD, 9P_FS; not
