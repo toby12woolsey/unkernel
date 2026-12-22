@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:31:23 +0000
+Subject: [PATCH] 9p: keep the nanoseconds of timestamps with 9P2000.L
+
+v9fs_fill_super() leaves s_time_gran at the default of alloc_super(),
+one second, so timestamp_truncate() drops the fraction of every time the
+client sets: utimensat(2) sends whole seconds to the server, although
+Tsetattr carries nanoseconds and the server stores them. A file copied
+with its times (cp -p, touch -r, tar) is then up to a second older than
+its source, and an inode timestamp the client updates itself loses its
+fraction until the next getattr.
+
+Set the granularity to 1 ns for 9P2000.L. The legacy protocols carry
+whole seconds in their stat, so they keep the default.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FCLDoamiy9nP76wmUD3hQc
+---
+ fs/9p/vfs_super.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/fs/9p/vfs_super.c b/fs/9p/vfs_super.c
+--- a/fs/9p/vfs_super.c
++++ b/fs/9p/vfs_super.c
+@@ -44,6 +44,7 @@ static int v9fs_fill_super(struct super_block *sb)
+ 		sb->s_op = &v9fs_super_ops_dotl;
+ 		if (!(v9ses->flags & V9FS_NO_XATTR))
+ 			sb->s_xattr = v9fs_xattr_handlers;
++		sb->s_time_gran = 1;
+ 	} else {
+ 		sb->s_op = &v9fs_super_ops;
+ 		sb->s_time_max = U32_MAX;

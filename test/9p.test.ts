@@ -14,7 +14,7 @@ import { P9FrameAssembler, serve9p } from "../js/core/9p.ts";
 import { FsError, type Fs, type FsAttr, type FsFile } from "../js/core/fs.ts";
 import { MemoryFs, type MemoryFsChange } from "../js/core/memfs.ts";
 import { hostMode, nodeFs } from "../js/node/nodefs.ts";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
@@ -426,6 +426,18 @@ test("a computed file is evaluated once per open: its reads and getattr see that
 	assert.equal(dec.decode(await c.read(again, 0, 1000)), `${n}\n`.repeat(n));
 	assert.equal(dec.decode(await c.read(fid, 0, 1000)), got, "the first open file keeps its result");
 	await assert.rejects(c.open("count", O_RDWR), errno(13));
+});
+
+test("nodeFs: a host file's time in whole milliseconds is that number, not one just before it", async (t) => {
+	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-time-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const f = joinPath(dir, "f"), fs = nodeFs(dir);
+	writeFileSync(f, "x");
+	// Binary fractions, which utimes() (seconds as a double) sets exactly.
+	for (const s of [1500000000.25, 1766400000.125, 1766400123.5, 1766400123.875, 1.5]) {
+		utimesSync(f, s, s);
+		assert.equal((await fs.getattr("/f")).mtimeMs, s * 1000);
+	}
 });
 
 test("Tlink: a hard link through an Fs with link (nodeFs); EPERM without it and for a directory, EROFS on a read-only mount; a link and a rename never overlap", async (t) => {

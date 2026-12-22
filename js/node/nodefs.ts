@@ -66,6 +66,9 @@ export function hostMode(type: FsAttr["type"], mode: number, platform: NodeJS.Pl
 	return mode | ((mode & 0o444) >> 2);
 }
 
+/** Nanoseconds as milliseconds. Number(ns) alone would round to 256 ns, which puts some whole milliseconds just before themselves. */
+const msOf = (ns: bigint): number => Number(ns / 1_000_000n) + Number(ns % 1_000_000n) / 1e6;
+
 function attrOf(st: BigStats): FsAttr {
 	const type = st.isDirectory() ? "dir" : st.isSymbolicLink() ? "symlink" : "file";
 	return {
@@ -73,9 +76,9 @@ function attrOf(st: BigStats): FsAttr {
 		mode: hostMode(type, Number(st.mode)),
 		size: Number(st.size),
 		nlink: Number(st.nlink),
-		atimeMs: Number(st.atimeNs) / 1e6,
-		mtimeMs: Number(st.mtimeNs) / 1e6,
-		ctimeMs: Number(st.ctimeNs) / 1e6,
+		atimeMs: msOf(st.atimeNs),
+		mtimeMs: msOf(st.mtimeNs),
+		ctimeMs: msOf(st.ctimeNs),
 		ino: st.ino,
 		dev: st.dev,
 	};

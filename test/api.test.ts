@@ -20,7 +20,7 @@
 // suite marked "one kernel" boots once and runs its tests in order on it.
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -2086,6 +2086,11 @@ console.log(stdout.trim());
 			assert.equal(lines.at(-2), lines.at(-1), "ls -i shows stat's inode number");
 			assert.equal(readFileSync(path.join(scratch, "nd", "g.txt"), "utf8"), "made\n");
 			assert.ok(lstatSync(path.join(scratch, "gl")).isSymbolicLink());
+			// Times the guest sets keep their fraction (s_time_gran).
+			utimesSync(path.join(scratch, "sub", "h.txt"), 1500000000.25, 1500000000.25);
+			await pastWindow();
+			await sh("echo t > /work/sub/t.txt; touch -r /work/sub/h.txt /work/sub/t.txt");
+			assert.equal(statSync(path.join(scratch, "sub", "t.txt")).mtimeMs, 1500000000250);
 			// A process with its cwd there keeps it busy.
 			const holder = await hold("cd /work && echo in && read _");
 			await assert.rejects(m.unmount(), (e: Error & { code?: string }) => e.code === "EBUSY");
