@@ -339,10 +339,17 @@ export class MountTable {
 		return this.#boot ? this.#boot.then(fn) : fn();
 	}
 
-	/** Mount createKernel's `mounts` (already parsed) once kwtty answers. */
+	/** Mount createKernel's `mounts` (already parsed) once kwtty answers: at the same time, but one inside another (/work/cache in /work) after it, which would hide it. */
 	mountAll(list: Parsed[]): void {
 		if (!list.length) return;
-		const boot = Promise.allSettled(list.map((m) => this.mount(m.path, m.fs, { timeout: BOOT_TIMEOUT_MS, ...m.opts }))).then((rs) => {
+		const settled = list.map(() => Promise.withResolvers<void>());
+		const boot = Promise.allSettled(list.map((m, i) => {
+			let outer = -1; // the nearest one that m is inside of
+			list.forEach((o, j) => {
+				if (m.path.startsWith(`${o.path}/`) && (outer < 0 || o.path.length > list[outer]!.path.length)) outer = j;
+			});
+			return this.mount(m.path, m.fs, { timeout: BOOT_TIMEOUT_MS, ...m.opts }, settled[outer]?.promise).finally(settled[i]!.resolve);
+		})).then((rs) => {
 			if (this.#boot === boot) this.#boot = undefined;
 			const failed = rs.flatMap((r) => (r.status === "rejected" ? [r.reason as Error] : []));
 			for (const e of failed) this.#log(`[host] ${e?.message ?? e}`);
@@ -352,7 +359,8 @@ export class MountTable {
 		this.#boot = boot;
 	}
 
-	async mount(path: string, src: FsSource, opts: MountOptions = {}): Promise<Mount> {
+	/** `after`: resolves when the guest may mount it (mountAll()). */
+	async mount(path: string, src: FsSource, opts: MountOptions = {}, after?: Promise<unknown>): Promise<Mount> {
 		const vsock = this.#vsock;
 		if (!vsock) throw new MountError("ENODEV", "host file systems need the vsock device, which this instance has not: it was created with vsock: false");
 		if (this.#down) throw new MountError("ECONNABORTED", "the kernel exited");
@@ -375,6 +383,7 @@ export class MountTable {
 			h.gone();
 			throw e;
 		};
+		await after;
 		const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
 		let r: ExecResult<string>;
 		try {

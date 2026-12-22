@@ -2131,6 +2131,14 @@ console.log(stdout.trim());
 		});
 	});
 
+	test("mounts: one inside another is mounted after it and stays visible, whatever their order", { timeout: 60000 }, async (t) => {
+		const vm = await boot(t, { log: () => {}, mounts: { "/work/a/b": { "b.txt": "b" }, "/work/a": { "a.txt": "a" }, "/other": { "o.txt": "o" }, "/work": { "w.txt": "w" } } });
+		assert.deepEqual([...vm.mounts.keys()], ["/work/a/b", "/work/a", "/other", "/work"], "listed at once, as given");
+		const r = await vm.exec("cat", ["/work/w.txt", "/work/a/a.txt", "/work/a/b/b.txt", "/other/o.txt"], { timeout: 60000 });
+		assert.deepEqual([r.stdout, r.stderr], ["wabo", ""]);
+		await vm.stop();
+	});
+
 	test("mounts: without vsock createKernel rejects ENODEV before booting; a failed boot mount rejects the exec() that waited, later ones run",
 		{ skip: (!kernelHasVsock && "the kernel under test has no kwvsock") || (!kernelHas9p && "the kernel under test has no 9p") }, async (t) => {
 		await assert.rejects(createKernel({ kernel: testKernel, vsock: false, mounts: { "/m": { a: "b" } } }), (e: Error & { code?: string }) => e.name === "MountError" && e.code === "ENODEV");
