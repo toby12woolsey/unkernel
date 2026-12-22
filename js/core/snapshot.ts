@@ -559,12 +559,19 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
+	// subarray() clips, so a file without its end would otherwise restore with zeros there.
+	const need = (end: number) => {
+		if (!(end <= bytes.length)) throw new Error(`snapshot: the file is cut short (${bytes.length} bytes, it needs at least ${end})`);
+	};
 	let p = MAGIC.length;
+	need(p + 4);
 	const hlen = dv.getUint32(p, true);
 	p += 4;
+	need(p + hlen);
 	const h = JSON.parse(decoder.decode(bytes.subarray(p, p + hlen)));
 	p += hlen;
 	if (h.version !== 1 && h.version !== 2) throw new Error(`unsupported snapshot version ${h.version}`);
+	need(p + h.inputBytes + h.chunks * (4 + CHUNK));
 	const input = bytes.slice(p, p + h.inputBytes);
 	p += h.inputBytes;
 	const memory = newSnapshotMemory(h.memoryBytes);

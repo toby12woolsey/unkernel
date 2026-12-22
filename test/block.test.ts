@@ -18,7 +18,7 @@ import { BlockHost, CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, Z
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
-import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch, verifySnapshotDisks } from "../js/core/snapshot.ts";
+import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch, verifySnapshotDisks, type KernelSnapshot } from "../js/core/snapshot.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
@@ -1992,4 +1992,14 @@ test("openDisks: the distro opens with the disks and comes first; a failure of e
 	}
 	const none = await openDisks(undefined, [], gatedDisks().registry, diskCtx());
 	assert.deepEqual([none.distro, none.disks, none.skipped], [undefined, [], []]);
+});
+
+test("decodeSnapshot() refuses a file that is cut short anywhere, never restoring the missing memory as zeros", () => {
+	const memory = new Uint8Array(4 * 65536).fill(7);
+	const file = encodeSnapshot({ version: 1, fingerprint: "x", cpus: 1, memory64: false, memory, freeBytes: 0, monotonicMs: 1, consoleSize: null,
+		input: new Uint8Array(5), disks: [], devices: {} } as unknown as KernelSnapshot);
+	assert.deepEqual(decodeSnapshot(file).memory, memory);
+	for (const cut of [1, 1000, 65539, 65540, 150000, 4 * 65540, 4 * 65540 + 3, file.length - 20, file.length - 10])
+		assert.throws(() => decodeSnapshot(file.subarray(0, file.length - cut)), /cut short/, `${cut} bytes missing`);
+	assert.throws(() => decodeSnapshot(new Uint8Array(100)), /not an unkernel snapshot/);
 });
