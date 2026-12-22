@@ -6,14 +6,14 @@
 
 /** Options whose value is the next argument. */
 const WITH_VALUE = new Set([
-	"kernel", "distro", "initrd", "append", "user", "mem", "timeout", "input", "input-delay", "size",
+	"kernel", "distro", "initrd", "append", "user", "mem", "code-cache", "timeout", "input", "input-delay", "size",
 	"profile", "profile-hz", "profile-insns", "profile-root", "disk", "data", "data-template",
 	"net-wisp", "net-mtu", "tailscale-authkey", "tailscale-state", "tailscale-login-server",
 	"tailscale-hostname", "tailscale-exit-node", "sound-wav", "sound-in-wav", "cpus", "mount",
 	"forward", "restore",
 ]);
 /** Those whose value is a number: the CLI would read any other as NaN (no timeout, say). */
-const NUMBERS = new Set(["mem", "timeout", "input-delay", "profile-hz", "profile-insns", "net-mtu", "cpus"]);
+const NUMBERS = new Set(["mem", "code-cache", "timeout", "input-delay", "profile-hz", "profile-insns", "net-mtu", "cpus"]);
 /** Options without a value. */
 const FLAGS = new Set([
 	"aslr", "stats", "snapshot", "no-net", "no-jit", "gpu", "tailscale", "tailscale-accept-routes",

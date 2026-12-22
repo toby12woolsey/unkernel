@@ -64,13 +64,15 @@ vDSO:
   ERET does on arm64, so an STXR after a syscall, a fault, an interrupt
   or a task switch fails and an LDXR/STXR loop retries.
 - features: AT_HWCAP is FP | ASIMD | CPUID | the KW_ISA_* features kwemu
-  implements (AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, JSCVT, SHA3,
-  ASIMDDP, SHA512).
+  implements (AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP,
+  JSCVT, LRCPC, SHA3, ASIMDDP, SHA512, ILRCPC), FPHP and ASIMDHP only
+  with kw.isa=+fp16: kwemu runs half precision as interpreter calls, so
+  FP16 starts off.
   kwemu answers the MRS of the ID registers itself, so the kernel
   emulates none. /proc/cpuinfo is in arm64's format for kwemu's MIDR_EL1,
   with the Features line in HWCAP bit order. kw.isa= takes armv8, -feat
   and +feat, with the Features names (and "lse" for atomics, "dotprod"
-  for asimddp), for A/B measurements and bisecting.
+  for asimddp, "fp16" for fphp), for A/B measurements and bisecting.
 - ptrace: arm64's regsets (NT_PRSTATUS, NT_PRFPREG, NT_ARM_TLS,
   NT_ARM_SYSTEM_CALL) on the task's struct kw_regs, with
   HAVE_ARCH_TRACEHOOK, so gdb and strace work; a tracer changes or skips
@@ -84,7 +86,8 @@ Time, interrupts and the host:
 - The timer is a one-shot deadline on the host's monotonic clock, which
   also drives sched_clock. The timer, the host's interrupts (bits in
   wasm_host_irqs, one per device) and the host yield (every 20 ms) are
-  checked when a 200k-instruction slice ends and in idle. The slice
+  checked when a 200k-instruction slice ends and in idle; a slice is cut
+  to end about when the timer expires (kw_slice_cut()). The slice
   belongs to the CPU: each syscall and page fault charges it 1000
   instructions, so a kernel-bound loop still sees timer ticks, and
   __cond_resched() polls them every 128 calls. irq_work runs from the
@@ -113,9 +116,9 @@ syscall restarts; a vfork child only once it has exec'd or exited,
 which its parent waits for where it cannot park), kernel threads at
 their kw_park_point(), kwparkd last. Between the two phases,
 work under way finishes first: kwparkd waits up to HZ/2 for every
-workqueue worker to be idle, so that a worker in the middle of an item
-(a netns teardown's cleanup_net()) is not left waiting for kernel
-threads that have parked.
+workqueue worker and kthread_worker to be idle, so that a worker in the
+middle of an item (a netns teardown's cleanup_net()) is not left
+waiting for kernel threads that have parked.
 At the consistent point (every task parked, every other CPU
 checked in at idle) the host gets wasm_snapshot_point() and copies the
 memory, optionally after drop_caches(). Every task then resumes on a
@@ -174,7 +177,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  119 ++
+ arch/wasm/Kconfig                        |  120 ++
  arch/wasm/Kconfig.debug                  |    1 +
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
@@ -192,11 +195,11 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/futex.h            |   70 ++
  arch/wasm/include/asm/hwcap.h            |   25 +
  arch/wasm/include/asm/io.h               |   23 +
- arch/wasm/include/asm/irq.h              |   62 ++
+ arch/wasm/include/asm/irq.h              |   62 +
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  252 +++++
- arch/wasm/include/asm/kwcpu.h            |   23 +
+ arch/wasm/include/asm/kw_emu.h           |  281 +++++
+ arch/wasm/include/asm/kwcpu.h            |   34 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
  arch/wasm/include/asm/mmu.h              |   10 +
@@ -217,7 +220,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/syscall.h          |   95 ++
  arch/wasm/include/asm/syscall_wrapper.h  |   55 +
  arch/wasm/include/asm/thread_info.h      |   51 +
- arch/wasm/include/asm/time.h             |   19 +
+ arch/wasm/include/asm/time.h             |   25 +
  arch/wasm/include/asm/tlbflush.h         |   30 +
  arch/wasm/include/asm/uaccess.h          |  108 ++
  arch/wasm/include/asm/unistd.h           |   13 +
@@ -244,42 +247,42 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/Makefile                |   31 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
  arch/wasm/kernel/asm-offsets.c           |   20 +
- arch/wasm/kernel/cpu.c                   |  199 ++++
+ arch/wasm/kernel/cpu.c                   |  219 ++++
  arch/wasm/kernel/entry.S                 |  174 +++
  arch/wasm/kernel/head.S                  |   45 +
- arch/wasm/kernel/irq.c                   |  387 +++++++
+ arch/wasm/kernel/irq.c                   |  396 +++++++
  arch/wasm/kernel/irqflags.c              |   10 +
- arch/wasm/kernel/kwemu_stub.c            |   51 +
- arch/wasm/kernel/park.c                  | 1275 ++++++++++++++++++++++
- arch/wasm/kernel/process.c               |  529 +++++++++
+ arch/wasm/kernel/kwemu_stub.c            |   52 +
+ arch/wasm/kernel/park.c                  | 1312 ++++++++++++++++++++++
+ arch/wasm/kernel/process.c               |  545 +++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  264 +++++
  arch/wasm/kernel/random.c                |   19 +
  arch/wasm/kernel/reboot.c                |   46 +
- arch/wasm/kernel/setup.c                 |   70 ++
+ arch/wasm/kernel/setup.c                 |   72 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
  arch/wasm/kernel/smp.c                   |  314 ++++++
  arch/wasm/kernel/sync.c                  |   75 ++
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
- arch/wasm/kernel/time.c                  |  126 +++
- arch/wasm/kernel/traps.c                 |  248 +++++
+ arch/wasm/kernel/time.c                  |  127 +++
+ arch/wasm/kernel/traps.c                 |  376 +++++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
- arch/wasm/kernel/wait.c                  |  269 +++++
+ arch/wasm/kernel/wait.c                  |  272 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
  arch/wasm/lib/Makefile                   |    4 +
  arch/wasm/lib/delay.c                    |   20 +
  arch/wasm/lib/multi3.c                   |   25 +
  arch/wasm/mm/Makefile                    |    6 +
- arch/wasm/mm/fault.c                     |  367 +++++++
+ arch/wasm/mm/fault.c                     |  367 ++++++
  arch/wasm/mm/init.c                      |   47 +
  arch/wasm/mm/sigpage.c                   |   63 ++
- arch/wasm/mm/tlb.c                       |  397 +++++++
+ arch/wasm/mm/tlb.c                       |  541 +++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
- drivers/tty/hvc/hvc_wasm.c               |  183 ++++
+ drivers/tty/hvc/hvc_wasm.c               |  183 +++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10921 insertions(+)
+ 106 files changed, 11329 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -394,7 +397,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,120 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -438,6 +441,7 @@ new file mode 100644
 +	select ARCH_HAS_PTE_SPECIAL
 +	select HAVE_PAGE_SIZE_4KB
 +	select VMALLOC_FLAT
++	select CMA
 +	select HAVE_ARCH_MMAP_RND_BITS
 +	select LOCK_MM_AND_FIND_VMA
 +	select GENERIC_SMP_IDLE_THREAD if SMP
@@ -1384,7 +1388,7 @@ new file mode 100644
 +struct pt_regs;
 +
 +/* Run pending timer/host interrupts if irqs are enabled in @regs' context. */
-+void wasm_poll_irqs(struct pt_regs *regs);
++bool wasm_poll_irqs(struct pt_regs *regs);
 +/* Nanoseconds until the next timer expiry, -1 if none. */
 +long long wasm_timer_timeout(void);
 +/* Periodic yield to the host event loop (irq.c, traps.c). */
@@ -1529,7 +1533,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,281 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1542,9 +1546,10 @@ new file mode 100644
 + * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
 + * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
 + * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
-+ * extensions, LSE atomics, SHA-512, SHA-3, JSCVT and the dot product are
-+ * optional features (KW_ISA_*, below), enabled only when this build
-+ * implements them.
++ * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
++ * RCpc loads and stores with an immediate offset and half-precision
++ * arithmetic are optional features (KW_ISA_*, below), enabled only when
++ * this build implements them.
 + * .agents/a64.md lists which instructions are implemented; every other
 + * encoding raises KW_EV_ILLEGAL.
 + *
@@ -1613,7 +1618,7 @@ new file mode 100644
 +extern "C" {
 +#endif
 +
-+#define KW_ABI_VERSION 7
++#define KW_ABI_VERSION 9
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -1669,14 +1674,19 @@ new file mode 100644
 +};
 +
 +/*
-+ * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
-+ * the decoded-block cache and its op arena, JIT bookkeeping.
++ * Bytes the kernel reserves for a struct kw_cpu (8-byte aligned): TLBs, the
++ * decoded-block cache and its op arena, JIT bookkeeping. The kernel chooses
++ * the size, a multiple of 1 MiB from KW_CPU_SIZE (the default) to
++ * KW_CPU_SIZE_MAX: what is beyond the default goes to the caches of decoded
++ * and compiled code (the block table, the op arena and the JIT's slots);
++ * the TLBs keep their size.
 + */
 +#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE_MAX (24 * 1024 * 1024)
 +
 +/*
-+ * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
-+ * (TLBs, exclusive monitor, caches) belong to the emulator.
++ * Only the leading fields are public. The rest of the bytes (TLBs,
++ * exclusive monitor, caches) belong to the emulator.
 + */
 +struct kw_cpu {
 +	uint64_t phys_base;            /* linear address of physical address 0 */
@@ -1689,10 +1699,29 @@ new file mode 100644
 +	/* see "jit_busy / flush_all" above */
 +	uint32_t jit_busy;             /* written by kwemu only */
 +	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
++	uint64_t cache_size;           /* the size the caches have now:
++					  KW_CPU_SIZE, then kw_cpu_init's */
++	/* see "Lending the reserve" below */
++	uint32_t cache_hold;           /* written by the caller only */
++	uint32_t cache_ask;            /* set by kwemu, cleared by the caller */
 +};
 +
-+/* Zero and initialise the whole KW_CPU_SIZE block. */
-+void kw_cpu_init(struct kw_cpu *cpu);
++/*
++ * Initialise the block of `size` bytes (see KW_CPU_SIZE). The caches of
++ * decoded and compiled code start with what KW_CPU_SIZE bytes hold and
++ * take all of it, once, when the guest keeps compiling code they have just
++ * dropped. Until then kwemu writes only the first KW_CPU_SIZE bytes and
++ * the last 64 KiB; it takes all at once if that holds no more compiled
++ * code (see cache_size).
++ *
++ * Lending the reserve: a caller may use the bytes kwemu does not write yet
++ * for something else. It sets cache_hold after kw_cpu_init, while
++ * cache_size is KW_CPU_SIZE; kwemu then sets cache_ask instead of taking
++ * the rest, at every compile that would. The caller frees the bytes (their
++ * content does not matter), clears cache_hold, from any CPU, and the next
++ * such compile takes them. If it cannot, the caches stay as they are.
++ */
++void kw_cpu_init(struct kw_cpu *cpu, uint64_t size);
 +
 +/*
 + * Run guest code from regs until an event. Returns enum kw_event_kind and
@@ -1728,7 +1757,7 @@ new file mode 100644
 +
 +/*
 + * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
-+ * (they map to the AT_HWCAP bits the kernel reports). Bits 10..63 are
++ * (they map to the AT_HWCAP bits the kernel reports). Bits 12..63 are
 + * reserved. An instruction of a feature that is not implemented, or not
 + * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
 + * kw_isa_supported() says which ones this build implements.
@@ -1745,6 +1774,10 @@ new file mode 100644
 +#define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
 +#define KW_ISA_JSCVT	(1ULL << 8)	/* FJCVTZS (HWCAP_JSCVT) */
 +#define KW_ISA_DOTPROD	(1ULL << 9)	/* SDOT, UDOT, vector and by element (HWCAP_ASIMDDP) */
++#define KW_ISA_LRCPC	(1ULL << 10)	/* LDAPUR*, STLUR* (FEAT_LRCPC2; HWCAP_LRCPC and
++					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
++#define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
++					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
 +
 +/* The KW_ISA_* features this kwemu build implements. */
 +uint64_t kw_isa_supported(void);
@@ -1786,7 +1819,7 @@ diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwcpu.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,34 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
@@ -1799,14 +1832,25 @@ new file mode 100644
 +#include <linux/smp.h>
 +#include <asm/kw_emu.h>
 +
++/* Bytes of each CPU's struct kw_cpu: what kw.cache= says, or its default (tlb.c). */
++extern unsigned long kw_cpu_size;
++/* A struct kw_cpu from memblock, not initialised; NULL without memory. */
++struct kw_cpu *kw_cpu_alloc(void);
++/* This CPU's kwemu set cache_ask (tlb.c, "Lending the reserve"). Interrupts are off. */
++void kw_cache_ask(struct kw_cpu *cpu);
++/* CPU 0's (setup_arch()). */
++void kw_cpu_alloc_boot(void);
++
 +#ifdef CONFIG_SMP
-+/* CPU 0's is static (tlb.c); the others' come from memblock (setup.c). */
++/* The other CPUs' come from kw_smp_init_cpus() (smp.c). */
 +extern struct kw_cpu *kw_cpus[NR_CPUS];
 +#define wasm_kw_cpu (kw_cpus[raw_smp_processor_id()])
++#define kw_cpu_of(cpu) (kw_cpus[cpu])
 +/* A secondary CPU sets up its kwemu (tlb.c). */
 +void kw_cpu_start(void);
 +#else
-+extern struct kw_cpu *const wasm_kw_cpu;
++extern struct kw_cpu *wasm_kw_cpu;
++#define kw_cpu_of(cpu) wasm_kw_cpu
 +#endif
 +
 +#endif /* _ASM_WASM_KWCPU_H */
@@ -3433,14 +3477,20 @@ diff --git a/arch/wasm/include/asm/time.h b/arch/wasm/include/asm/time.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/time.h
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,25 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_TIME_H
 +#define _ASM_WASM_TIME_H
 +
-+#ifdef CONFIG_SMP
 +#include <linux/percpu.h>
++
++/* Why the running user slice is to be cut anew (traps.c): */
++#define KW_RECUT_TIMER	1	/* the clockevent was programmed (time.c) */
++#define KW_RECUT_GAP	2	/* the CPU waited idle, blocked or yielded to the host (irq.c, wait.c) */
++DECLARE_PER_CPU(u8, kw_slice_recut);
++
++#ifdef CONFIG_SMP
 +
 +/* Expiry (monotonic ns) of this CPU's one-shot clockevent, or -1. */
 +DECLARE_PER_CPU(long long, kw_timer_expiry);
@@ -5250,7 +5300,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,219 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -5263,6 +5313,7 @@ new file mode 100644
 +#include <linux/string.h>
 +#include <asm/hwcap.h>
 +#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
 +
 +/*
 + * The arm64 features user space can detect: AT_HWCAP and the "Features"
@@ -5301,15 +5352,26 @@ new file mode 100644
 +	{ "sha2",	HWCAP_SHA2,	KW_ISA_SHA2 },
 +	{ "crc32",	HWCAP_CRC32,	KW_ISA_CRC32 },
 +	{ "atomics",	HWCAP_ATOMICS,	KW_ISA_LSE,	"lse" },
++	{ "fphp",	HWCAP_FPHP,	KW_ISA_FP16,	"fp16" },
++	{ "asimdhp",	HWCAP_ASIMDHP,	KW_ISA_FP16 },
 +	{ "cpuid",	HWCAP_CPUID,	0 },	/* only if KW_HWCAP_CPUID */
 +	{ "jscvt",	HWCAP_JSCVT,	KW_ISA_JSCVT },
++	{ "lrcpc",	HWCAP_LRCPC,	KW_ISA_LRCPC },
 +	{ "sha3",	HWCAP_SHA3,	KW_ISA_SHA3 },
 +	{ "asimddp",	HWCAP_ASIMDDP,	KW_ISA_DOTPROD,	"dotprod" },
 +	{ "sha512",	HWCAP_SHA512,	KW_ISA_SHA512 },
++	{ "ilrcpc",	HWCAP_ILRCPC,	KW_ISA_LRCPC },	/* the same bit as lrcpc */
 +};
 +
-+/* The KW_ISA_* features the command line leaves on (all of them). */
-+static u64 kw_isa_want __initdata = ~(u64)0;
++/*
++ * The KW_ISA_* features the command line leaves on: all of them but FP16,
++ * which starts off until it is measured (kwemu runs half precision as
++ * interpreter calls, so a library that picks its FP16 code from AT_HWCAP
++ * may get slower); kw.isa=+fp16 turns it on. Off, it is not listed,
++ * ID_AA64PFR0_EL1 says no half precision, FPCR.FZ16 is RES0 and every
++ * FP16 instruction raises SIGILL.
++ */
++static u64 kw_isa_want __initdata = ~KW_ISA_FP16;
 +/* What user space sees; the defaults are ARMv8.0-A with FP and AdvSIMD. */
 +static char kw_isa_str[128] __ro_after_init = "fp asimd";
 +unsigned long kw_elf_hwcap __ro_after_init = HWCAP_FP | HWCAP_ASIMD;
@@ -5321,15 +5383,20 @@ new file mode 100644
 +}
 +
 +/*
-+ * kw.isa=LIST: a comma-separated list applied from left to right. "armv8"
++ * kw.isa=LIST: a comma-separated list applied from left to right, from
++ * every feature but FP16 on (kw_isa_want). "armv8"
 + * turns every optional feature off (ARMv8.0-A with FP and AdvSIMD only),
 + * "-feat" turns one off, "+feat" (or "feat") turns one back on if kwemu
 + * implements it; the names are those of the Features line (aes, pmull,
-+ * sha1, sha2, crc32, atomics, jscvt, sha3, asimddp, sha512; "lse" is atomics
-+ * and "dotprod" asimddp too). For example
-+ * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse or kw.isa=armv8,+crc32.
++ * sha1, sha2, crc32, atomics, fphp, asimdhp, jscvt, lrcpc, sha3, asimddp,
++ * sha512, ilrcpc; "lse" is atomics, "dotprod" asimddp and "fp16" fphp
++ * too). For example
++ * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse, kw.isa=armv8,+crc32 or
++ * kw.isa=+fp16.
 + * kwemu runs SHA512 only together with SHA2 (kw_set_isa drops it
-+ * otherwise), so -sha2 turns both off.
++ * otherwise), so -sha2 turns both off; lrcpc and ilrcpc are one KW_ISA_*
++ * feature (LDAPUR, STLUR: ID_AA64ISAR1_EL1.LRCPC = 2), so either name
++ * turns both on or off, and so are fphp and asimdhp (KW_ISA_FP16).
 + */
 +static int __init kw_isa_param(char *arg)
 +{
@@ -5437,7 +5504,10 @@ new file mode 100644
 +	seq_puts(m, "CPU architecture: 8\n");
 +	seq_printf(m, "CPU variant\t: 0x%x\n", (KW_MIDR >> 20) & 0xf);
 +	seq_printf(m, "CPU part\t: 0x%03x\n", (KW_MIDR >> 4) & 0xfff);
-+	seq_printf(m, "CPU revision\t: %d\n\n", KW_MIDR & 0xf);
++	seq_printf(m, "CPU revision\t: %d\n", KW_MIDR & 0xf);
++	/* What kwemu's caches of this CPU have now, of what kw.cache= reserved. */
++	seq_printf(m, "kw cache\t: %llu of %lu MiB\n\n",
++		   READ_ONCE(kw_cpu_of(cpu_id)->cache_size) >> 20, kw_cpu_size >> 20);
 +
 +	return 0;
 +}
@@ -5683,7 +5753,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/irq.c
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,396 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
@@ -5843,14 +5913,15 @@ new file mode 100644
 +}
 +
 +/* Caller did irqentry_enter*(): we are "in the interrupt" with irqs off. */
-+void wasm_poll_irqs(struct pt_regs *regs)
++/* True if anything was pending. */
++bool wasm_poll_irqs(struct pt_regs *regs)
 +{
 +	struct pt_regs *old_regs;
 +	u32 pending = wasm_pending_irqs();
 +	int irq;
 +
 +	if (!pending)
-+		return;
++		return false;
 +
 +	irq_enter_rcu();
 +	old_regs = set_irq_regs(regs);
@@ -5868,6 +5939,7 @@ new file mode 100644
 +			generic_handle_irq(irq);
 +	set_irq_regs(old_regs);
 +	irq_exit_rcu();
++	return true;
 +}
 +
 +/* Let the host event loop breathe at least this often while the guest is busy. */
@@ -5890,6 +5962,8 @@ new file mode 100644
 +	u64 now;
 +
 +	kw_yield_to_host();
++	/* It may have taken milliseconds. */
++	__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
 +	now = wasm_cpu_clock_get_monotonic();
 +	kw_last_yield_ns = now;
 +	return now;
@@ -5995,6 +6069,8 @@ new file mode 100644
 +	 * SMP: once CPU 0 holds every other CPU here (park.c, the rendezvous).
 +	 */
 +	if (unlikely(READ_ONCE(kw_park_final))) {
++		/* A park cycle; the tick may stay programmed across it. */
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
 +#ifdef CONFIG_SMP
 +		if (kw_park_rendezvous())
 +			return;
@@ -6014,6 +6090,7 @@ new file mode 100644
 +	/* Stacks of tasks that moved away: dropped before this CPU sleeps. */
 +	kw_stack_drain();
 +	if (!kw_irq_pending() && timeout != 0) {
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
 +		if (smp_processor_id() == 0)
 +			kw_idle(timeout);	/* the host's devices may wake it too */
 +		else
@@ -6022,8 +6099,10 @@ new file mode 100644
 +							    0, timeout);
 +	}
 +#else
-+	if (!READ_ONCE(wasm_host_irqs) && timeout != 0)
++	if (!READ_ONCE(wasm_host_irqs) && timeout != 0) {
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
 +		kw_idle(timeout);
++	}
 +#endif
 +
 +	state = irqentry_enter(&regs);
@@ -6090,7 +6169,7 @@ diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/kwemu_stub.c
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Placeholder kwemu (include/kw_emu.h) used when building without KWEMU=. */
 +
@@ -6098,9 +6177,10 @@ new file mode 100644
 +#include <linux/string.h>
 +#include <asm/kw_emu.h>
 +
-+void kw_cpu_init(struct kw_cpu *cpu)
++void kw_cpu_init(struct kw_cpu *cpu, uint64_t size)
 +{
-+	memset(cpu, 0, KW_CPU_SIZE);
++	memset(cpu, 0, size);
++	cpu->cache_size = size;
 +}
 +
 +uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
@@ -6146,7 +6226,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1275 @@
+@@ -0,0 +1,1312 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -6667,13 +6747,49 @@ new file mode 100644
 +}
 +
 +/*
++ * A kthread_worker that runs, is about to, or has an item under way or
++ * queued (kwvsock's, for one). A worker being destroyed may be freed
++ * meanwhile, and a new one may not have its data yet; freed memory stays
++ * mapped here (flat vmalloc), so a stale read at worst makes the settling
++ * wait longer, never past its limit.
++ */
++static bool kw_park_worker_busy(struct task_struct *t)
++{
++	struct kthread_worker *worker;
++
++	if (!(t->flags & PF_KTHREAD) || (t->flags & PF_EXITING) ||
++	    kthread_func(t) != kthread_worker_fn)
++		return false;
++	worker = kthread_probe_data(t);
++	if (!worker)
++		return task_is_running(t);
++	/*
++	 * A queued item counts: every kthread_worker can run in this phase
++	 * (only user tasks are parked, and nothing here freezes or parks a
++	 * worker), so it will take it. The worker takes an item off the list
++	 * and records it under its lock, on its CPU: read the list, then
++	 * whether it is on its CPU, then the item. Without the lock this is
++	 * best effort; a worker missed here can fail the phase below, which
++	 * names it.
++	 */
++	if (!list_empty_careful(&worker->work_list))
++		return true;
++	smp_rmb();
++	if (task_is_running(t) || READ_ONCE(t->on_cpu))
++		return true;
++	smp_rmb();
++	return READ_ONCE(worker->current_work) != NULL;
++}
++
++/*
 + * With the user tasks parked and every kernel thread still running, let
-+ * work that is under way finish. A workqueue worker in the middle of an
-+ * item may wait for other kernel threads: a netns teardown's
-+ * cleanup_net() waits for grace periods, the expedited grace-period
-+ * worker and other work items. Once those have parked it never gets back
-+ * to its park point. An idle worker sleeps in TASK_IDLE; wait until every
-+ * worker is idle, at most HZ/2 and never past the cycle's deadline.
++ * work that is under way finish. A workqueue worker or a kthread_worker in
++ * the middle of an item may wait for other kernel threads: a netns
++ * teardown's cleanup_net() waits for grace periods, the expedited
++ * grace-period worker and other work items. Once those have parked it never
++ * gets back to its park point. An idle workqueue worker sleeps in TASK_IDLE,
++ * an idle kthread_worker sleeps with no item under way or queued; wait until
++ * every worker is idle, at most HZ/2 and never past the cycle's deadline.
 + */
 +static int kw_park_settle_work(unsigned long deadline)
 +{
@@ -6685,8 +6801,9 @@ new file mode 100644
 +
 +		rcu_read_lock();
 +		for_each_process_thread(g, t) {
-+			if ((t->flags & PF_WQ_WORKER) &&
-+			    !(READ_ONCE(t->__state) & TASK_NOLOAD)) {
++			if (((t->flags & PF_WQ_WORKER) &&
++			     !(READ_ONCE(t->__state) & TASK_NOLOAD)) ||
++			    kw_park_worker_busy(t)) {
 +				busy = true;
 +				break;
 +			}
@@ -7426,7 +7543,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/process.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,545 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Tasks and context switching.
@@ -7508,7 +7625,7 @@ new file mode 100644
 +	unsigned long dropped;		/* stacks this CPU's host was told to drop */
 +	unsigned long lost;		/* drops that found the list full */
 +	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup) */
-+	unsigned long followed;		/* ... and moved there (it was idle, this CPU busy) */
++	unsigned long followed;		/* ... and moved to an idle one (this CPU was busy) */
 +};
 +
 +static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
@@ -7691,10 +7808,26 @@ new file mode 100644
 +}
 +
 +/*
++ * @cpu if it is idle, else another idle CPU that @p may use, else -1. A
++ * wakeup names the waker's CPU, and a woken task may get here before the
++ * waker has gone to sleep there.
++ */
++static int kw_move_idle_cpu(struct task_struct *p, int cpu)
++{
++	int dest;
++
++	for_each_cpu_wrap(dest, &p->cpus_mask, cpu)
++		if (cpu_active(dest) && idle_cpu(dest))
++			return dest;
++	return -1;
++}
++
++/*
 + * TIF_KW_MOVE: an affinity change that excludes this CPU (arch_stay_move()),
 + * or a better CPU named while the task was held (arch_stay_move_to()). That
-+ * one is taken only if it is idle now and this CPU has other work: a move
-+ * costs a fresh stack, and the code the JIT compiled for the task here.
++ * one, or another if it is busy by now, is taken only if it is idle and this
++ * CPU has other work: a move costs a fresh stack, and the code the JIT
++ * compiled for the task here.
 + */
 +void kw_exit_to_user_move(void)
 +{
@@ -7704,11 +7837,11 @@ new file mode 100644
 +	p->thread.move_to = 0;
 +	if (dest >= 0) {
 +		this_cpu_inc(kw_move_stats.hinted);
-+		if (single_task_running() || !idle_cpu(dest)) {
++		dest = single_task_running() ? -1 : kw_move_idle_cpu(p, dest);
++		if (dest < 0) {
 +			/* Unless an affinity change also wants it elsewhere. */
 +			if (cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
 +				return;
-+			dest = -1;
 +		} else {
 +			this_cpu_inc(kw_move_stats.followed);
 +		}
@@ -8623,7 +8756,7 @@ diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/setup.c
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/init.h>
@@ -8632,6 +8765,7 @@ new file mode 100644
 +#include <linux/module.h>
 +#include <linux/mm.h>
 +#include <linux/sched/task.h>
++#include <asm/kwcpu.h>
 +#include <asm/processor.h>
 +#include <asm/random.h>
 +#include <asm/sections.h>
@@ -8692,6 +8826,7 @@ new file mode 100644
 +
 +	paging_init();
 +	setup_boot_rng();
++	kw_cpu_alloc_boot();
 +	kw_smp_init_cpus();
 +}
 diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
@@ -9173,8 +9308,8 @@ new file mode 100644
 +	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
 +
 +	for (cpu = 1; cpu < n; cpu++) {
-+		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
-+		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
++		/* kwemu's state (kw_cpu_size) for each further CPU. */
++		kw_cpus[cpu] = kw_cpu_alloc();
 +		if (!kw_cpus[cpu]) {
 +			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
 +			break;
@@ -9487,7 +9622,7 @@ diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/time.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,127 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/clocksource.h>
@@ -9528,6 +9663,7 @@ new file mode 100644
 +static int wasm_clockevent_set_next_event(unsigned long delta,
 +					  struct clock_event_device *dev)
 +{
++	__this_cpu_or(kw_slice_recut, KW_RECUT_TIMER);
 +	WRITE_ONCE(wasm_timer_expiry,
 +		   (long long)wasm_cpu_clock_get_monotonic() + delta);
 +	return 0;
@@ -9618,7 +9754,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,376 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -9629,6 +9765,7 @@ new file mode 100644
 +#include <linux/entry-common.h>
 +#include <linux/irq-entry-common.h>
 +#include <linux/kw_park.h>
++#include <linux/math64.h>
 +#include <linux/nospec.h>
 +#include <linux/ptrace.h>
 +#include <linux/sched.h>
@@ -9642,6 +9779,7 @@ new file mode 100644
 +#include <asm/kwprof.h>
 +#include <asm/park.h>
 +#include <asm/syscall.h>
++#include <asm/time.h>
 +#include <asm/tlbflush.h>
 +#include <asm/wasm.h>
 +
@@ -9656,6 +9794,110 @@ new file mode 100644
 + */
 +#define KW_SLICE	200000ULL
 +#define KW_ENTRY_COST	1000ULL
++
++/*
++ * The CPU's timer is only checked between slices, so a slice is cut to end
++ * about when the timer expires: from the time left and the rate at which
++ * this CPU used its budget lately (user instructions, and KW_ENTRY_COST for
++ * each syscall and fault). The rate is the highest one measured, lowered by
++ * 1/16 at each measurement, so that one slice with a sleep in it hardly
++ * lowers it. When it is too high the slice ends late (at most as late as an
++ * uncut one), when it is too low the slice ends early and the rest of the
++ * wait gets a slice of its own. On a coarse clock (100 us in a page that is
++ * not cross-origin isolated) a slice cut to a timer less than one step away
++ * is cut the same way again at each refill until the clock steps.
++ */
++#define KW_SLICE_MIN	2000ULL
++/* Slices are added up until they last this long, then measure the rate. */
++#define KW_SLICE_RATED_NS	(20 * NSEC_PER_USEC)
++/*
++ * The lowest rate assumed, a budget of about 50 million a second, so that
++ * a rate measured in a slow phase does not cut the slices of faster code
++ * after it far too short, each at the cost of a clock read. Code slower
++ * than that ends its slices late.
++ */
++#define KW_RATE_MIN	50
++
++struct kw_slice {
++	u64 start_ns;
++	u64 start_budget;
++	/* start_* belong to the running slice. */
++	bool measuring;
++	/* Slices measured so far, not yet KW_SLICE_RATED_NS long together. */
++	u64 sum_ns;
++	u64 sum_used;
++	/* Budget used per 1024 ns. */
++	u32 rate;
++};
++static DEFINE_PER_CPU(struct kw_slice, kw_slice) = { .rate = 400 };
++
++DEFINE_PER_CPU(u8, kw_slice_recut);
++
++/* The slice, or the part of it since the last cut, ended at @now: what it says about the rate. */
++static void kw_slice_rate(struct kw_cpu *cpu, u64 now)
++{
++	struct kw_slice *slice = this_cpu_ptr(&kw_slice);
++	u64 used = slice->start_budget - min(slice->start_budget, cpu->budget);
++	u64 rate;
++
++	if (!slice->measuring)
++		return;
++	slice->measuring = false;
++	/* A clock that went back has nothing to count; equal readings (a coarse clock) do. */
++	if ((s64)(now - slice->start_ns) < 0) {
++		slice->sum_ns = 0;
++		slice->sum_used = 0;
++		return;
++	}
++	slice->sum_ns += now - slice->start_ns;
++	slice->sum_used += used;
++	if (slice->sum_ns < KW_SLICE_RATED_NS)
++		return;
++	slice->rate = max_t(u32, slice->rate - slice->rate / 16, KW_RATE_MIN);
++	rate = div64_u64(slice->sum_used << 10, slice->sum_ns);
++	if (rate > slice->rate)
++		slice->rate = min_t(u64, rate, 1U << 20);
++	slice->sum_ns = 0;
++	slice->sum_used = 0;
++}
++
++/*
++ * Lower cpu->budget to what fits before the timer expires, but not below
++ * KW_SLICE_MIN unless less is left. Cut anew after the timer was set, the
++ * slice keeps the work it did so far for the rate; after an idle wait, a
++ * wait for another CPU or a host yield, neither it nor the slices summed so
++ * far count. A recut never lengthens a slice: after the timer moved later
++ * the slice ends early once, and the refill cuts afresh. @now: a clock
++ * reading still current, or 0 to read the clock (also after any recut).
++ */
++static void kw_slice_cut(struct kw_cpu *cpu, u64 now)
++{
++	struct kw_slice *slice = this_cpu_ptr(&kw_slice);
++	long long expiry = READ_ONCE(wasm_timer_expiry);
++	u8 recut = __this_cpu_read(kw_slice_recut);
++
++	__this_cpu_write(kw_slice_recut, 0);
++	if (recut & KW_RECUT_GAP) {
++		slice->measuring = false;
++		slice->sum_ns = 0;
++		slice->sum_used = 0;
++	}
++	/* No timer, or nothing left to cut (the refill cuts). */
++	if (expiry < 0 || !cpu->budget)
++		return;
++	if (!now || recut)
++		now = wasm_cpu_clock_get_monotonic();
++	kw_slice_rate(cpu, now);
++	if ((long long)now >= expiry)
++		cpu->budget = min(cpu->budget, KW_SLICE_MIN);
++	/* Not cut for a timer this far away, which also bounds the product. */
++	else if ((u64)expiry - now < 20 * NSEC_PER_MSEC)
++		cpu->budget = min(cpu->budget, max((((u64)expiry - now) * slice->rate) >> 10,
++						   KW_SLICE_MIN));
++	slice->start_ns = now;
++	slice->start_budget = cpu->budget;
++	slice->measuring = true;
++}
 +
 +int show_unhandled_signals = 1;
 +
@@ -9724,10 +9966,15 @@ new file mode 100644
 +	irqentry_exit_to_user_mode(regs);
 +}
 +
-+static void do_user_interrupt(struct pt_regs *regs)
++/* Returns its clock reading if it took no interrupt, else 0. */
++static u64 do_user_interrupt(struct pt_regs *regs)
 +{
 +	u64 now = wasm_cpu_clock_get_monotonic();
 +	bool yield = kw_yield_due(now);
++	bool took;
++
++	/* Before another task can run on this CPU's slice. */
++	kw_slice_rate(wasm_kw_cpu, now);
 +
 +	/*
 +	 * SMP: every CPU yields to its own host. CPU 0's serves the devices;
@@ -9742,13 +9989,14 @@ new file mode 100644
 +		kw_yield_now();
 +
 +	irqentry_enter_from_user_mode(regs);
-+	wasm_poll_irqs(regs);
++	took = wasm_poll_irqs(regs);
 +	/* A time sample of user code, which needs task context (prof.c). */
 +	kw_prof_user_tick();
 +	irqentry_exit_to_user_mode(regs);
 +
 +	if (yield && IS_ENABLED(CONFIG_SMP))
 +		kw_yield_now();
++	return took ? 0 : now;
 +}
 +
 +void __noreturn user_mode_loop(struct pt_regs *regs)
@@ -9770,6 +10018,9 @@ new file mode 100644
 +		 */
 +		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
 +			kw_park_user();
++
++		if (unlikely(__this_cpu_read(kw_slice_recut)))
++			kw_slice_cut(cpu, 0);
 +
 +		/*
 +		 * Each entry to user mode is an exception return, and on arm64
@@ -9810,6 +10061,8 @@ new file mode 100644
 +#endif
 +		ev = kw_run(cpu, &regs->user);
 +		local_irq_disable();
++		if (unlikely(cpu->cache_ask))
++			kw_cache_ask(cpu);
 +
 +		/*
 +		 * A stop only for an instruction sample: user code goes on, as if
@@ -9857,10 +10110,21 @@ new file mode 100644
 +			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
 +			break;
 +		case KW_EV_BUDGET:
-+		case KW_EV_INTERRUPT:
-+			do_user_interrupt(regs);
++		case KW_EV_INTERRUPT: {
++			unsigned long switches = current->nvcsw + current->nivcsw;
++			u64 now = do_user_interrupt(regs);
++
++			/* Another task's slice may have run meanwhile: not measured across the refill. */
++			this_cpu_ptr(&kw_slice)->measuring = false;
 +			cpu->budget = KW_SLICE;
++			/*
++			 * Its clock reading, unless it took an interrupt or this
++			 * task was switched out meanwhile (kw_slice_cut() also
++			 * reads anew after a recut was asked for).
++			 */
++			kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
 +			break;
++		}
 +		default:
 +			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
 +			break;
@@ -9986,7 +10250,7 @@ diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/wait.c
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,272 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: how a CPU waits for another. A guest CPU is a host thread that the
@@ -10029,6 +10293,7 @@ new file mode 100644
 +#include <linux/smp.h>
 +#include <linux/spinlock.h>
 +#include <asm/irq.h>
++#include <asm/time.h>
 +#include <asm/wasm.h>
 +
 +bool kw_spin_unfair __read_mostly = true;
@@ -10127,6 +10392,8 @@ new file mode 100644
 +		return;
 +	__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
 +			(u64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
++	/* Time passed outside the user slice (traps.c). */
++	__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
 +}
 +
 +/*
@@ -11214,7 +11481,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,541 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -11233,10 +11500,13 @@ new file mode 100644
 + * compiles (kw_flush_later()).
 + */
 +
++#include <linux/cma.h>
 +#include <linux/init.h>
++#include <linux/memblock.h>
 +#include <linux/mm.h>
 +#include <linux/sched.h>
 +#include <linux/smp.h>
++#include <linux/workqueue.h>
 +#include <asm/cacheflush.h>
 +#include <asm/hwcap.h>
 +#include <asm/irq.h>
@@ -11245,20 +11515,156 @@ new file mode 100644
 +#include <asm/tlbflush.h>
 +#include <asm/wasm.h>
 +
-+static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
++/* 0 until kw_cpu_alloc_boot() when the command line has no kw.cache=. */
++unsigned long kw_cpu_size;
++
++/*
++ * kw.cache=MiB: the size of each CPU's struct kw_cpu, from KW_CPU_SIZE to
++ * KW_CPU_SIZE_MAX (the default: kw_cache_default()). kwemu's caches of
++ * decoded and compiled code start with what KW_CPU_SIZE holds and take
++ * what is beyond it when the guest keeps compiling code they dropped
++ * (kw_cpu_init()); until then the guest has it (kw_cache_lend()).
++ */
++static int __init kw_cache_param(char *arg)
++{
++	unsigned long mib;
++
++	if (!arg || kstrtoul(arg, 10, &mib) || mib < KW_CPU_SIZE >> 20 ||
++	    mib > KW_CPU_SIZE_MAX >> 20) {
++		pr_warn("kw.cache: ignoring '%s': not a size in MiB from %d to %d\n",
++			arg ?: "", KW_CPU_SIZE >> 20, KW_CPU_SIZE_MAX >> 20);
++		return 0;
++	}
++	kw_cpu_size = mib << 20;
++	return 0;
++}
++early_param("kw.cache", kw_cache_param);
++
++/*
++ * Without kw.cache=: KW_CPU_SIZE_MAX, since a CPU that never grows costs
++ * the guest one pageblock (kw_cache_lend()). Only movable pages can use
++ * what is lent, so where all CPUs' reserves together are more than an
++ * eighth of the free memory the default is KW_CPU_SIZE, and nothing grows.
++ */
++static unsigned long __init kw_cache_default(void)
++{
++	phys_addr_t free = memblock_phys_mem_size() - memblock_reserved_size();
++	int cpus = 1;
 +
 +#ifdef CONFIG_SMP
-+struct kw_cpu *kw_cpus[NR_CPUS] = { (struct kw_cpu *)kw_cpu_storage };
++	cpus = min_t(int, wasm_cpu_count(), nr_cpu_ids);
++#endif
++	if ((phys_addr_t)(KW_CPU_SIZE_MAX - KW_CPU_SIZE) * cpus > free / 8)
++		return KW_CPU_SIZE;
++	return KW_CPU_SIZE_MAX;
++}
++
++struct kw_cpu *__init kw_cpu_alloc(void)
++{
++	/* Whole pageblocks of it can be a CMA area (kw_cache_lend()). */
++	return memblock_alloc_raw(kw_cpu_size, CMA_MIN_ALIGNMENT_BYTES);
++}
++
++#ifdef CONFIG_SMP
++struct kw_cpu *kw_cpus[NR_CPUS];
 +
 +/* The mm whose page table this CPU's kwemu walks. */
 +static DEFINE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
 +#define kw_loaded_mm (*this_cpu_ptr(&kw_loaded_mm_pcpu))
 +#else
-+struct kw_cpu *const wasm_kw_cpu = (struct kw_cpu *)kw_cpu_storage;
++struct kw_cpu *wasm_kw_cpu;
 +
 +/* The mm whose page table the emulator currently walks. */
 +static struct mm_struct *kw_loaded_mm;
 +#endif
++
++void __init kw_cpu_alloc_boot(void)
++{
++	struct kw_cpu *cpu;
++
++	if (!kw_cpu_size)
++		kw_cpu_size = kw_cache_default();
++	cpu = kw_cpu_alloc();
++	if (!cpu)
++		panic("no memory for kwemu's state (%lu MiB)", kw_cpu_size >> 20);
++#ifdef CONFIG_SMP
++	kw_cpus[0] = cpu;
++#else
++	wasm_kw_cpu = cpu;
++#endif
++}
++
++/*
++ * Lending the reserve (asm/kw_emu.h). Until a CPU's caches grow, kwemu
++ * writes only the first KW_CPU_SIZE bytes of its struct kw_cpu and the
++ * last KW_CACHE_KEPT. The whole pageblocks between are a CMA area per CPU,
++ * so the page allocator uses them for movable pages (page cache, anonymous
++ * memory) and MemTotal counts them. When a CPU's kwemu asks for its
++ * reserve, a work item takes the area, which migrates what is in it, and
++ * clears cache_hold. If a page cannot move, or the area is more than an
++ * eighth of the memory that is available (as in kw_cache_default(): the
++ * caches only save time), they stay as they are and a later request tries
++ * again.
++ */
++#define KW_CACHE_KEPT	(64 << 10)
++#define KW_CACHE_RETRY	HZ
++
++static struct cma *kw_cache_cma[NR_CPUS] __ro_after_init;
++static u64 kw_cache_next_try[NR_CPUS];
++static struct cpumask kw_cache_asked;
++
++static void kw_cache_take(struct work_struct *work)
++{
++	int cpu;
++
++	for_each_cpu(cpu, &kw_cache_asked) {
++		struct cma *cma = kw_cache_cma[cpu];
++		unsigned long pages = cma_get_size(cma) >> PAGE_SHIFT;
++
++		cpumask_clear_cpu(cpu, &kw_cache_asked);
++		if (!READ_ONCE(kw_cpu_of(cpu)->cache_hold))
++			continue;
++		if (si_mem_available() < (long)(8 * pages))
++			continue;
++		if (cma_alloc(cma, pages, 0, true))
++			WRITE_ONCE(kw_cpu_of(cpu)->cache_hold, 0);
++	}
++}
++static DECLARE_WORK(kw_cache_work, kw_cache_take);
++
++void kw_cache_ask(struct kw_cpu *cpu)
++{
++	int self = smp_processor_id();
++
++	cpu->cache_ask = 0;
++	if (time_before64(get_jiffies_64(), kw_cache_next_try[self]))
++		return;
++	kw_cache_next_try[self] = get_jiffies_64() + KW_CACHE_RETRY;
++	cpumask_set_cpu(self, &kw_cache_asked);
++	schedule_work(&kw_cache_work);
++}
++
++/* Before cma_init_reserved_areas() (a core_initcall) hands the areas out. */
++static void __init kw_cache_lend(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		phys_addr_t at = __pa(kw_cpu_of(cpu));
++		phys_addr_t base = ALIGN(at + KW_CPU_SIZE, CMA_MIN_ALIGNMENT_BYTES);
++		phys_addr_t end = ALIGN_DOWN(at + kw_cpu_size - KW_CACHE_KEPT,
++					     CMA_MIN_ALIGNMENT_BYTES);
++		char name[CMA_MAX_NAME];
++
++		if (end <= base)
++			continue;
++		snprintf(name, sizeof(name), "kwcache%d", cpu);
++		/* On an error (too many areas) the CPU keeps its reserve. */
++		if (cma_init_reserved_mem(base, end - base, pageblock_order, name,
++					  &kw_cache_cma[cpu]))
++			pr_warn("kw.cache: no CMA area for CPU%d, which keeps its reserve\n", cpu);
++	}
++}
 +
 +static int __init kw_cpu_setup(void)
 +{
@@ -11267,7 +11673,11 @@ new file mode 100644
 +	if (kw_abi_version() != KW_ABI_VERSION)
 +		panic("kwemu ABI version %u, kernel expects %u",
 +		      kw_abi_version(), KW_ABI_VERSION);
-+	kw_cpu_init(cpu);
++	kw_cpu_init(cpu, kw_cpu_size);
++	/* Every CPU's caches start alike: with all of it, or able to grow. */
++	if (cpu->cache_size < kw_cpu_size)
++		kw_cache_lend();
++	cpu->cache_hold = !!kw_cache_cma[0];
 +	kw_isa_init(cpu);
 +	cpu->phys_base = 0;
 +	cpu->irq_pending = &wasm_host_irqs;
@@ -11283,7 +11693,8 @@ new file mode 100644
 +{
 +	struct kw_cpu *cpu = wasm_kw_cpu;
 +
-+	kw_cpu_init(cpu);
++	kw_cpu_init(cpu, kw_cpu_size);
++	cpu->cache_hold = !!kw_cache_cma[smp_processor_id()];
 +	kw_set_isa(cpu, kw_isa_enabled());
 +	cpu->phys_base = 0;
 +	cpu->irq_pending = kw_irq_word_of(smp_processor_id());

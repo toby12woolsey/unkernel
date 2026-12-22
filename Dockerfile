@@ -87,6 +87,7 @@ RUN qemu-aarch64 --version && llvm-mc --version >/dev/null \
  && zig build test -j2 --summary all \
  && node test/a64-simd-fuzz.mjs 1000 \
  && node test/a64-simd-fuzz.mjs --fp 1000 \
+ && node test/a64-simd-fuzz.mjs --fp16 1000 \
  && echo 'A64 and SIMD checks passed' > /tmp/cpu-results.txt
 
 # The base initramfs of this checkout: base.cpio for the bundle and
@@ -115,7 +116,7 @@ RUN npm install --global pnpm@12.14.0 \
 COPY --from=guest-base /src/vendor/build/initramfs/ vendor/build/initramfs/
 ARG KW_BUNDLE_URL=""
 ARG KW_ALLOW_STALE_KERNEL=""
-ARG KW_BUNDLE_SHA256=8eb2ad43a8d5d4c4ef6f238cf70349b52f89681ce311ed71573dc8f087118983
+ARG KW_BUNDLE_SHA256=56c6caa0b378223abceccf48aaeb15b4cba87ae188e88af6d17d79a08a12603b
 RUN set -eu; \
     release=https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6; \
     fetch() { curl -fsSL --retry 3 "$1" -o "$2"; printf '%s  %s\n' "$3" "$2" | sha256sum -c -; }; \
@@ -158,7 +159,7 @@ RUN node --test test/distro-fetch.test.ts
 USER root
 RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
  && node --test --test-concurrency=2 web/test/*.test.ts test/cli-args.test.ts test/9p.test.ts test/simd.test.ts \
-      test/audio*.test.ts test/camera*.test.ts test/display.test.ts test/output.test.ts \
+      test/audio*.test.ts test/camera*.test.ts test/display.test.ts test/output.test.ts test/worker-shared.test.ts \
       test/gl-gpu.test.ts test/vk.test.ts test/va*.test.ts test/*-host.test.ts \
       test/tailscale-crypto.test.ts test/tailscale-noise.test.ts test/tailscale-wireguard.test.ts \
       test/tailscale-client.test.ts test/tailscale-control.test.ts test/tailscale-derp.test.ts test/tailscale-h2.test.ts \

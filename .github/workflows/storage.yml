@@ -37,7 +37,7 @@ jobs:
         run: |
           pnpm test:cli && pnpm test:jit && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws \
             && pnpm test:9p && pnpm test:distro-fetch && pnpm test:gl-gpu && pnpm test:vk \
-            && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:simd \
+            && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:worker-shared && pnpm test:simd \
             && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host
       - name: Additional SDK unit tests
         run: |

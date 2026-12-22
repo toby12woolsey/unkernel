@@ -96,7 +96,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 | SMP: CPU bring-up, `kw_host_call()`; IPIs; waits | `arch/wasm/kernel/smp.c`, `irq.c`, `wait.c` |
 | WASI wrappers, `wasi_ptr()` | `arch/wasm/kernel/wasi.c` |
 | sync IRQ | `arch/wasm/kernel/sync.c` |
-| kwemu glue, ABI check, `kw_cpu_storage` | `arch/wasm/mm/tlb.c` |
+| kwemu glue, ABI check, `kw.cache=`, `kw_cpu_alloc()` | `arch/wasm/mm/tlb.c` |
 | software uaccess and the fault path | `arch/wasm/mm/fault.c` |
 | flat vmalloc | `mm/vmalloc-flat.c` (`CONFIG_VMALLOC_FLAT`) |
 | arm64 syscall table | `arch/wasm/kernel/Makefile.syscalls`, `syscall_table.c` |
@@ -115,7 +115,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 7. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 9. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -126,15 +126,56 @@ a patch re-export.
   release whose number is not this one (web.md, The page's kernel).
 - ISA extensions: `kw_cpu_init` enables every one kwemu implements; `tlb.c`
   then calls `kw_isa_init()` (cpu.c), which calls `kw_set_isa()` once with
-  what `kw.isa=` leaves on and advertises exactly the set it returns.
+  what `kw.isa=` leaves on (by default every feature but FP16, arm64 user
+  ABI) and advertises exactly the set it returns.
   `kw_set_isa()` drops all decoded code, so it is for boot only.
 - `kw_host_reset()` is for a restored snapshot (`__kw_resume`, and each
   other CPU's `kw_secondary_restart()` on SMP): the memory
   belongs to a new module instance, so kwemu forgets its JIT slots without
   `kw_host_jit_free`, asks `kw_host_jit_caps` again and drops all decoded
   code.
-- `KW_CPU_SIZE` is 9 MiB, reserved statically (`kw_cpu_storage`), so it
-  comes out of guest RAM; about 9 KiB of it is spare with the JIT, whose
+- A `struct kw_cpu` is what `kw.cache=MiB` on the command line says, from
+  `KW_CPU_SIZE` (9 MiB) to `KW_CPU_SIZE_MAX` (24 MiB; `tlb.c`,
+  `kw_cpu_size`; another value is ignored with a `kw.cache:` message; the
+  SDK's `codeCacheMiB`, the CLI's `--code-cache`). Without one it is
+  `KW_CPU_SIZE_MAX`, or `KW_CPU_SIZE` where the reserves of all CPUs (15
+  MiB each) are more than an eighth of the memory that is free at boot
+  (`kw_cache_default()`: 1 CPU below about 140 MiB, 4 below 500, 8 below
+  980). `setup_arch()` takes every CPU's from memblock, and
+  `kw_cpu_init()` gets the size: kwemu's caches of decoded and compiled
+  code start with what `KW_CPU_SIZE` holds and take what is beyond it
+  when the guest needs it (kwemu.md, Interpreter machinery, Cache size).
+  `/proc/cpuinfo` has each CPU's current size (`kw cache`, from
+  `cpu->cache_size`).
+  **Lending the reserve** (`tlb.c`, `kw_cache_lend()`; `select CMA`):
+  while a CPU's caches can still grow, the whole pageblocks between
+  `KW_CPU_SIZE` and the last 64 KiB of its struct (kwemu's tags) are a
+  CMA area (`kwcacheN`; `CMA_AREAS` is `NR_CPUS` in `kw_smp.config`), so
+  the page allocator uses them for movable pages (page cache, anonymous
+  memory; not slab or page tables, hence the eighth above) and MemTotal
+  counts them: a CPU that never grows costs 256 KiB, not 15 MiB
+  (MemTotal at 512 MiB: 504,852 kB on 1 CPU and 474,616 on 4, against
+  505,132 and 475,656 before; 2026-12-20). The CPU has `cache_hold` set,
+  so kwemu sets `cache_ask` instead of growing; `user_mode_loop()` sees
+  it after `kw_run()` (`kw_cache_ask()`), and a work item takes the area
+  with `cma_alloc()`, which drops the clean page cache in it and
+  migrates the rest, and clears `cache_hold`: the next compile that is
+  due grows. Nothing is taken while the area is more than an eighth of
+  `MemAvailable` (118 MiB: the caches only save time, and a guest that
+  short of memory needs the 15 MiB more), and a take fails when a page
+  of the area cannot move right then (a folio under I/O); the caches
+  then stay as they are, and a request a second or more later tries
+  again. kwemu keeps `Grow.due` across `kw_host_reset()`, so a snapshot
+  taken between the take and the growth loses neither.
+  Pageblocks are 256 KiB on UP too for this (`kw_defconfig`; config.md).
+  Measured 2026-12-20 at 512 MiB with memory full of page cache and 127
+  MiB of anonymous memory (`MemFree` 4 to 8 MiB, `CmaFree` 0), sqlite3.c
+  on 1 CPU and a Lua build on 4, where every CPU grew: the work item ran
+  0.03 to 0.25 ms after the request and took the 14.75 MiB in 2 to 27
+  ms (15 takes, 10 of them timed, none failed), the object files were
+  the same as without, and nothing was killed. With 81 MiB available a
+  CPU asked and stayed at 9 MiB, and the build finished.
+  About 9 KiB of the default is spare with the JIT, whose
   emission state (8 KiB, jitcore.zig `EmitArea`) lives there rather than
   on the 16 KiB kernel stack (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
   time through translate-c.
@@ -178,7 +219,7 @@ a patch re-export.
   part of the ABI version (a host takes a missing `flags` argument of
   `compile` as 0), and the kernel never calls them. Only a kwemu built with
   `-Dkwemu-jit=true` (build.sh's default; `KWEMU_JIT=0` leaves it out)
-  imports them, and it then owns 1024 stub functions in the kernel's
+  imports them, and it then owns 4096 stub functions in the kernel's
   exported `__indirect_function_table` (kwemu.md; a64/jit.md). A host
   that returns 0 from `kw_host_jit_caps` gets the interpreter only.
 
@@ -342,6 +383,8 @@ Node's `node:wasi`.
   Otherwise a loop of cheap syscalls never sees a timer tick and is never
   preempted (apt busy-polls dpkg's status pipe with `pselect()` after EOF,
   and dpkg would never run again).
+  The slice is also cut to end about when the CPU's timer expires (traps.c,
+  `kw_slice_cut()`).
 - While user code is busy, or while a task loops in the kernel
   (`kw_cond_resched_poll()`, on UP and on CPU 0 of SMP), the kernel yields
   to the host at most every 20 ms.
@@ -408,22 +451,34 @@ MTE, PAC, BTI, GCS or POE.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), SHA3 (bit
-  17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also
-  names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), FP16 (HWCAP_FPHP and
+  HWCAP_ASIMDHP, bits 9 and 10, listed as `fphp` and `asimdhp`, one kwemu
+  feature: `fp16` also names it in `kw.isa=`, and either name turns both
+  on or off), JSCVT (bit 13), LRCPC
+  (HWCAP_LRCPC, bit 15, and HWCAP_ILRCPC, bit 26, listed as `lrcpc` and
+  `ilrcpc`: one KW_ISA_* bit for LDAPUR/STLUR, ID_AA64ISAR1_EL1.LRCPC = 2),
+  SHA3 (bit 17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`;
+  `dotprod` also names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
   the same names in HWCAP order, with arm64's other fields for kwemu's
   MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
   revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space
   picks code paths from these (OpenSSL reads AT_HWCAP), so nothing beyond
-  what kwemu runs is listed: no SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or
-  BTI.
+  what kwemu runs is listed: no SVE, SM3/SM4, RNG, PAC or BTI.
 - `kw.isa=` masks features for A/B measurements and bisecting: a comma
   list applied left to right; `armv8` turns every optional feature off,
   `-aes` one off, `+aes` (or `aes`) one back on; the names are the
-  Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`).
-  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off. A masked
+  Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`,
+  `fp16` names `fphp`).
+  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off; `lrcpc`
+  and `ilrcpc` are one feature, so either turns both off. A masked
   feature raises SIGILL like an unimplemented instruction. Every feature
-  kwemu implements starts on.
+  kwemu implements starts on except FP16, which stays off until it is
+  measured (kwemu runs half precision as interpreter calls, and glibc,
+  BLAS, ML runtimes or JS engines may take FP16 paths from HWCAP_FPHP or
+  HWCAP_ASIMDHP that would then run slower): `kw.isa=+fp16` turns it on
+  (`--append "kw.isa=+fp16"` with js/cli.ts). Off, `fphp` and `asimdhp`
+  are not listed, ID_AA64PFR0_EL1 reads 0x11, FPCR.FZ16 is RES0 and every
+  FP16 instruction raises SIGILL.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above

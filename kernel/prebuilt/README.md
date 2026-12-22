@@ -26,9 +26,9 @@ repository alone.
 
 | | |
 | --- | --- |
-| SHA-256 | `8eb2ad43a8d5d4c4ef6f238cf70349b52f89681ce311ed71573dc8f087118983` (13,454,088 bytes), the Dockerfile's `KW_BUNDLE_SHA256` |
-| Build id | `#0bb6594a2bde` (banner: `Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 ..., LLD 22.1.8 ...) #0bb6594a2bde`) |
-| UP kernel | the first 9,506,122 bytes, SHA-256 `61ff4f89b5d1862119538357ad7bc6b8845296e3fbfffc99e1490d74c23a2e5f` |
+| SHA-256 | `56c6caa0b378223abceccf48aaeb15b4cba87ae188e88af6d17d79a08a12603b` (13,790,374 bytes), the Dockerfile's `KW_BUNDLE_SHA256` |
+| Build id | `#423116bd6e79` (banner: `Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 ..., LLD 22.1.8 ...) #423116bd6e79`) |
+| UP kernel | the first 9,787,767 bytes, SHA-256 `772de8944e302d308ac907881eb16decb74920d4d667116363be6fb64a0116c4` |
 | Toolchain | clang 22.1.8 (conda-forge build), wasm-ld from LLVM 22.1.8 with `patches/llvm/`, Zig 0.16.0, Binaryen 134.a |
 
 `strings kernel/prebuilt/unkernel.wasm | grep -m1 'Linux version'` prints
@@ -93,7 +93,7 @@ byte. After a rebuild with that toolchain from the commit that last changed
 this file, this command prints nothing:
 
 ```sh
-head -c 9506122 kernel/prebuilt/unkernel.wasm | cmp - vendor/build/kernel/vmlinux32.wasm
+head -c 9787767 kernel/prebuilt/unkernel.wasm | cmp - vendor/build/kernel/vmlinux32.wasm
 ```
 
 ## License
