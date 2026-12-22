@@ -504,6 +504,33 @@ test("TCP retransmits unacknowledged data after the RTO and respects the guest w
 	out.splice(0);
 });
 
+test("TCP answers a keepalive probe and a zero window probe; an ACK in sequence gets no answer", async () => {
+	let ev!: NetConnectionEvents;
+	const { stack, out } = mkStack({
+		connect: (_a, e) => { ev = e; queueMicrotask(() => e.onConnect()); return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 }; },
+	});
+	const dst = ip4("93.184.215.14");
+	stack.send(tcp(40006, dst, 80, 1, 0, 2, undefined, [2, 4, 0x05, 0xb4]));
+	await until(() => out.length === 1);
+	const una = out.shift()!.seq! + 1;
+	stack.send(tcp(40006, dst, 80, 2, una, 16));
+	assert.equal(out.length, 0, "the handshake's ACK");
+	// Linux's probe (keepalive, or a closed window): no data, one before the next sequence number.
+	for (let i = 0; i < 2; i++) {
+		stack.send(tcp(40006, dst, 80, 1, una, 16));
+		const r = out.shift()!;
+		assert.deepEqual([r.flags, r.seq, r.ack, r.payload.length], [16, una, 2, 0]);
+	}
+	stack.send(tcp(40006, dst, 80, 2, una, 16));
+	assert.equal(out.length, 0, "no answer to an ACK in sequence, so two ends never bounce ACKs");
+	// With data to send, that is the answer.
+	ev.onData(new TextEncoder().encode("hi"));
+	assert.equal(out.splice(0).length, 1);
+	stack.send(tcp(40006, dst, 80, 2, una + 2, 16));
+	assert.equal(out.length, 0);
+	stack.close();
+});
+
 test("Wisp backend: fake DNS, flow-controlled writes, clean and refused closes", async () => {
 	await withWisp(async (b, seen) => {
 		const [ip] = await b.lookup("echo.test");

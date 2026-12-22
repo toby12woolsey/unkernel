@@ -548,7 +548,7 @@ class TcpConn implements TcpEndpoint {
 				this.handle!.end();
 			}
 			needAck = true;
-		}
+		} else if (seg.seq !== this.rcvNxt) needAck = true; // a keepalive or window probe (RFC 9293 3.10.7.4)
 		const before = this.sndNxt;
 		this.flush();
 		if (needAck && this.sndNxt === before) this.ack();
