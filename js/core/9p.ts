@@ -176,7 +176,7 @@ export function serve9p(vsock: Vsock, log: (msg: string) => void = () => {}): P9
 
 const enc = new TextEncoder();
 const lenient = new TextDecoder();
-const strict = new TextDecoder("utf-8", { fatal: true });
+const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }); // ignoreBOM keeps a leading U+FEFF, which is part of a name
 
 class Writer {
 	buf: Uint8Array;

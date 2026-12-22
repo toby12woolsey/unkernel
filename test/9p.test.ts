@@ -830,6 +830,23 @@ test("names that are not UTF-8 are refused (EILSEQ), never decoded lossily", asy
 	assert.equal((await c.walk(0, ["�"])).qids.length, 1);
 });
 
+test("a name that begins with U+FEFF is another file than the name without it, in MemoryFs and on the host", async (t) => {
+	const { mount } = setup(t);
+	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-bom-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	for (const fs of [new MemoryFs({ foo: "plain" }), nodeFs(dir)]) {
+		if (!(fs instanceof MemoryFs)) writeFileSync(joinPath(dir, "foo"), "plain");
+		const { c } = await mount(fs);
+		const f = await c.walk(0, []);
+		await c.lcreate(f.fid, "\ufefffoo", O_RDWR | O_TRUNC);
+		await c.write(f.fid, 0, "marked");
+		await c.clunk(f.fid);
+		assert.equal(dec.decode(await c.read(await c.open("foo"), 0, 9)), "plain");
+		assert.equal(dec.decode(await c.read(await c.open("\ufefffoo"), 0, 9)), "marked");
+		assert.deepEqual((await fs.readdir("/")).map((e) => e.name).sort(), ["foo", "\ufefffoo"]);
+	}
+});
+
 test("errors: handlers' errno codes (FsError, Node codes), anything else EIO and logged; missing methods EROFS/EOPNOTSUPP; xattr EOPNOTSUPP without a log line", async (t) => {
 	const { mount, logs } = setup(t);
 	const fs = filesOnly((p) => {

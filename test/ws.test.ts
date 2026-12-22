@@ -141,6 +141,7 @@ test("handshake headers, text and binary both ways, fragments with a ping betwee
 		p.send(1, "frag", { fin: false });
 		p.send(9, "pp");
 		p.send(0, "mented ✓");
+		p.send(1, "\ufeffmarked");
 		const pong = await p.frame();
 		assert.deepEqual([pong!.op, pong!.payload.toString()], [10, "pp"]);
 		p.send(2, new Uint8Array([9, 8]));
@@ -166,6 +167,7 @@ test("handshake headers, text and binary both ways, fragments with a ping betwee
 	await ws.send("héllo");
 	await ws.send(new Uint8Array([1, 2, 3]));
 	assert.equal(await read(ws), "fragmented ✓");
+	assert.equal(await read(ws), "\ufeffmarked", "a message is not a file: U+FEFF is part of it");
 	assert.deepEqual(await read(ws), new Uint8Array([9, 8]));
 	const big = new Uint8Array(200_000).map((_, i) => i & 255);
 	await ws.send(big);

@@ -193,7 +193,7 @@ export async function websocketOver(connect: GuestConnect, input: string | URL, 
 	let closeTimer: ReturnType<typeof setTimeout> | undefined;
 	let ctrl: ReadableStreamDefaultController<string | Uint8Array> | null = null;
 	let reading: Promise<string | Uint8Array | null> | null = null;
-	const decoder = new TextDecoder("utf-8", { fatal: true });
+	const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }); // ignoreBOM keeps a leading U+FEFF
 
 	const write = (op: number, payload: Uint8Array) => writer.write(frame(op, payload));
 

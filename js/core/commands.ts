@@ -159,7 +159,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 	const reader = conn.readable.getReader();
 	const writer = conn.writable.getWriter();
 	const parser = new TtyFrameParser();
-	const dec = new TextDecoder();
+	const dec = new TextDecoder("utf-8", { ignoreBOM: true }); // ignoreBOM keeps a leading U+FEFF
 	const enc = new TextEncoder();
 	let gone = false;
 	/** Every frame goes out through here, in call order. */

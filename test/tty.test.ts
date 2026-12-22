@@ -723,8 +723,8 @@ test("exec(): input then EOF, stdout and stderr as strings or bytes, a non-zero 
 	c.send(OPENED(5, 0xffffffff, 1, 1));
 	const frames = (await c.waitFrames(3)).slice(1);
 	assert.deepEqual(frames.map((x) => [x.type, dec.decode(x.payload)]), [[2, "héllo"], [7, ""]]);
-	c.send(DATA("hé"), DATA([0xc3]), DATA([0xa9]), STDERR("warn"), EXIT(0, 2));
-	assert.deepEqual(await r, { stdout: "héé", stderr: "warn", exitCode: 2, signal: null });
+	c.send(DATA("\ufeffhé"), DATA([0xc3]), DATA([0xa9]), STDERR("warn"), EXIT(0, 2));
+	assert.deepEqual(await r, { stdout: "\ufeffhéé", stderr: "warn", exitCode: 2, signal: null });
 
 	const g = fakeVsock();
 	const rb = execSubprocess(g.vsock, "head", ["-c", "3", "/dev/urandom"], { encoding: "buffer" });

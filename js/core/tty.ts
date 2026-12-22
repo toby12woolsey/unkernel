@@ -1262,7 +1262,7 @@ export async function execSubprocess(vsock: Vsock, file: string, args: readonly 
 		const end = await p.ended;
 		if (failure) throw failure;
 		if (end.type === "exit" || end.type === "signal") {
-			const decode = (b: Uint8Array) => (encoding === "buffer" ? b : new TextDecoder().decode(b));
+			const decode = (b: Uint8Array) => (encoding === "buffer" ? b : new TextDecoder("utf-8", { ignoreBOM: true }).decode(b)) /* a leading U+FEFF stays, as in child_process */;
 			return {
 				stdout: decode(stdout), stderr: decode(stderr),
 				exitCode: end.type === "exit" ? end.code : null,
