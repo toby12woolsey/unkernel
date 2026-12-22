@@ -465,6 +465,7 @@ const GO_MAIN = `package main
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -481,7 +482,14 @@ func main() {
 		panic(err)
 	}
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "wg: "))
-	cfg := fmt.Sprintf("private_key=%s\\nlisten_port=0\\npublic_key=%s\\nallowed_ip=10.0.0.2/32\\nendpoint=%s\\n", priv, peer, endpoint)
+	// Not listen_port=0: on a host without IPv6 the bind reports port 0 then.
+	probe, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		panic(err)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	probe.Close()
+	cfg := fmt.Sprintf("private_key=%s\\nlisten_port=%d\\npublic_key=%s\\nallowed_ip=10.0.0.2/32\\nendpoint=%s\\n", priv, port, peer, endpoint)
 	if err := dev.IpcSet(cfg); err != nil {
 		panic(err)
 	}
@@ -502,12 +510,7 @@ func main() {
 			pc.WriteTo(append([]byte("echo:"), buf[:n]...), addr)
 		}
 	}()
-	state, _ := dev.IpcGet()
-	for _, l := range strings.Split(state, "\\n") {
-		if strings.HasPrefix(l, "listen_port=") {
-			fmt.Println("port=" + strings.TrimPrefix(l, "listen_port="))
-		}
-	}
+	fmt.Printf("port=%d\\n", port)
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
 		if msg, ok := strings.CutPrefix(sc.Text(), "send "); ok {

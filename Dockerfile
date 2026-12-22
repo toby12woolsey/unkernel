@@ -140,19 +140,24 @@ RUN set -eu; \
     fetch "$release/virgl.wasm" vendor/build/gl-wasm/virgl.wasm 8d0fa5ff9ac7c9360f82fd3d88b530e2d9510076d0d6fef0a7ff2cb344d35979; \
     fetch "$release/kwvk-naga.wasm" vendor/build/vk/kwvk-naga.wasm 62e1aaeb43fcff7eb0696137816f6f3de628294565f44d89e73e672c51c0efae; \
     KW_DISTRO_FORMATS=erofs guest/build.sh distro ubuntu \
- && UNKERNEL_TEST_UBUNTU_PREFETCH=1 pnpm test:distro \
+ && export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=/src/test/skips.mjs --test-reporter-destination=stdout" \
+ && UNKERNEL_SKIPS_OK='once, from the Debian suite|Ubuntu uses its stock shell' UNKERNEL_TEST_UBUNTU_PREFETCH=1 pnpm test:distro \
  && pnpm test:block
 ARG KW_WISP=""
 RUN KW_LOCAL=1 KW_DEFAULT_DISTRO=ubuntu KW_WISP="$KW_WISP" KW_UBUNTU_APT_PROXY=1 NITRO_PRESET=node-server pnpm build:web
 
 
 FROM build AS checks
+# A skipped test fails these checks (test/skips.mjs), except the interop tests
+# whose programs (headscale, tailscale, wireguard-go) are not in this image.
+ENV NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=/src/test/skips.mjs --test-reporter-destination=stdout" \
+    UNKERNEL_SKIPS_OK="headscale|no go toolchain"
 # Exercise the read-only cache case as an unprivileged user.
 USER node
 RUN node --test test/distro-fetch.test.ts
 USER root
 RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
- && node --test --test-concurrency=2 web/test/*.test.ts test/9p.test.ts test/simd.test.ts \
+ && node --test --test-concurrency=2 web/test/*.test.ts test/cli-args.test.ts test/9p.test.ts test/simd.test.ts \
       test/audio*.test.ts test/camera*.test.ts test/display.test.ts test/output.test.ts \
       test/gl-gpu.test.ts test/vk.test.ts test/va*.test.ts test/*-host.test.ts \
       test/tailscale-crypto.test.ts test/tailscale-noise.test.ts test/tailscale-wireguard.test.ts \
@@ -162,18 +167,22 @@ RUN pnpm typecheck && pnpm typecheck:web && pnpm test:jit \
 # Give the four-CPU restore test the builder to itself. Wait for the parallel
 # Zig/QEMU stage and run one API test at a time, keeping all guest CPUs.
 COPY --from=cpu-checks /tmp/cpu-results.txt /tmp/cpu-results.txt
-RUN UNKERNEL_TEST_CONCURRENCY=1 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
+# The bundle has the test base here: the capture tests and kwtest need its programs.
+RUN node .erofs-verification/rebundle.mjs vendor/build/bundle/unkernel.wasm vendor/build/initramfs/base-test.cpio /tmp/test-bundle.wasm \
+ && UNKERNEL_TEST_KERNEL=/tmp/test-bundle.wasm UNKERNEL_TEST_CONCURRENCY=1 node --test --test-name-pattern='snapshot|sync\(\)|local Wisp|direct networking|distro image|aborted during the boot|rejects device objects|more disks than|kernel URL is revalidated' --test-skip-pattern='2 GiB' test/api.test.ts
 RUN node --test --test-concurrency=1 test/profile.test.ts test/serial.test.ts test/usb.test.ts test/bluetooth.test.ts
 # The kernel's checks on the bundle, as the release workflow runs them:
-# kwtest (vfork parking among them) and abitest on one CPU and on two.
+# kwtest (vfork parking among them) and abitest on one CPU and on two. The
+# kernel's own CPU count is checked: on one CPU the SMP checks skip and pass.
 RUN set -eu; \
     for cpus in 1 2; do \
       for t in kwtest abitest; do \
         status=0; \
-        node js/cli.ts --timeout 900 --smp "$cpus" --initrd base-test \
+        node js/cli.ts --timeout 900 --cpus "$cpus" --initrd base-test \
           --append "console=hvc0 rdinit=/usr/bin/$t" </dev/null > /tmp/$t.log 2>&1 || status=$?; \
         grep -v '^ok' /tmp/$t.log | tail -40; \
         [ "$status" = 0 ] && grep -q "$t: 0 failure(s)" /tmp/$t.log \
+          && { [ "$cpus" = 1 ] || grep -q "nr_cpu_ids=$cpus\." /tmp/$t.log; } \
           || { echo "$t on $cpus CPU(s) failed (exit $status)"; exit 1; }; \
       done; \
     done

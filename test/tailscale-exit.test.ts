@@ -50,12 +50,12 @@ function exitFixture() {
 const { hostIp, skip } = exitFixture();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Whether this host gets an answer from 1.1.1.1 (the internet checks skip without one). */
+/** Whether 1.1.1.1 gives this host an address for example.com (the internet checks skip without one; a filtered network may answer NXDOMAIN). */
 async function internet(): Promise<boolean> {
 	const s = createSocket("udp4");
 	try {
 		return await new Promise<boolean>((resolve) => {
-			s.on("message", () => resolve(true));
+			s.on("message", (m) => resolve((m[3]! & 15) === 0 && m.readUInt16BE(6) > 0));
 			s.on("error", () => resolve(false));
 			setTimeout(() => resolve(false), 2000);
 			s.send(dnsQuery("example.com"), 53, "1.1.1.1");
@@ -198,7 +198,7 @@ describe("guest behind an exit node", { skip, concurrency: 1 }, () => {
 				assert.deepEqual(vm.tailscale!.exitDNS?.map((r) => r.port), [53, 53], "1.1.1.1 and 8.8.8.8 (headscale names no resolver here)");
 				const before = await freshStats();
 				const out = await sh("nslookup example.com");
-				assert.match(out, /Address:?\s+\d+\.\d+\.\d+\.\d+/, out);
+				assert.match(out, /Name:\s+example\.com\s+Address:?\s+\d+\.\d+\.\d+\.\d+/, out); // the resolver has an Address line too
 				assert.doesNotMatch(out, /198\.18\./, "a real address");
 				const now = await freshStats();
 				assert.ok(now.tunnel!.dnsForwarded > before.tunnel!.dnsForwarded, JSON.stringify(now.tunnel));

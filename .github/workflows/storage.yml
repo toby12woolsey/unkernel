@@ -35,9 +35,9 @@ jobs:
         run: pnpm test:block
       - name: SDK regressions without a kernel build
         run: |
-          pnpm test:jit && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws \
+          pnpm test:cli && pnpm test:jit && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws \
             && pnpm test:9p && pnpm test:distro-fetch && pnpm test:gl-gpu && pnpm test:vk \
-            && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd \
+            && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:simd \
             && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host
       - name: Additional SDK unit tests
         run: |
@@ -45,4 +45,4 @@ jobs:
             test/tailscale-crypto.test.ts test/tailscale-control.test.ts test/tailscale-wireguard.test.ts \
             test/tailscale-noise.test.ts test/tailscale-h2.test.ts test/tailscale-derp.test.ts test/tailscale-client.test.ts
       - name: Web unit tests
-        run: node --test web/test/open.test.ts web/test/desktop.test.ts web/test/autosuspend.test.ts web/test/ubuntu-apt.test.ts
+        run: node --test web/test/*.test.ts

@@ -68,6 +68,9 @@ The API differs from 0.13-0.15. Examples of all of these are in
 - `zig build test` compares the A64 test guests with `qemu-aarch64`
   (`QEMU_AARCH64=` names another binary) and skips the comparison, with a
   note, when it is missing; `setup.sh --check` reports it as optional.
+  QEMU itself differs in two places (2026-12-22): 8.2.2 (Ubuntu 24.04)
+  gets FJCVTZS wrong, so 9 `fjcvtzs.wd` comparisons fail there, and 9.2.1
+  and 10.1.0 read `cntfrq_el0` as 0, so `atomictest` fails there.
 
 ## Host tools
 

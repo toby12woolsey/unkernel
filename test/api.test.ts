@@ -2960,7 +2960,7 @@ console.log(stdout.trim());
 			// An image from before DETACH (UNKERNEL_TEST_KERNEL=an older bundle): ordinary sessions, and attach() is ENOENT.
 			assert.equal(d.features & sdk.TTY_FEATURE_DETACH, 0);
 			await assert.rejects(vm.attach("abc"), isNoEnt(/older than ATTACH/));
-			return;
+			return t.skip("the kernel under test has no detachable sessions");
 		}
 		assert.match(d.sessionId, /^[0-9a-f]{32}$/);
 		const alive = async (vmx: Instance, pid: number) => (await vmx.exec("sh", ["-c", `[ -d /proc/${pid} ] && echo yes || echo no`])).stdout.trim() === "yes";
