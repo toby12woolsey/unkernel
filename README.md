@@ -1073,9 +1073,12 @@ docker run --rm -p 3000:3000 unkernel
 The Docker build boots Ubuntu by default and includes Alpine and Debian in
 Settings. It serves the stock Ubuntu package archives through a limited
 HTTPS relay so `sudo apt update` and `sudo apt install` work on the hosted
-page. For general guest internet access, pass `--build-arg KW_WISP=URL`
-with a Wisp server that accepts the page's origin. A running page can also
-select a relay with `?wisp=URL`.
+page. The guest's other TCP connections go out through the server itself, a
+Wisp relay at `/wisp/`: for the server's own page, to public IPv4 addresses
+only, without port 25. Anyone who can open the page can use it, and what
+they reach sees your server's address. `-e KW_WISP_RELAY=0` turns it off;
+`--build-arg KW_WISP=URL` uses another Wisp server, one that accepts the
+page's origin, and so does `?wisp=URL` in a running page.
 
 The image runs the kernel bundle committed in `kernel/prebuilt/`, built
 from this repository's kernel sources, with the checkout's own base system,

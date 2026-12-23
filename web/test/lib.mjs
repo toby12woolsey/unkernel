@@ -179,8 +179,8 @@ async function attachTarget(target, name, { shots } = {}) {
 			if (touch) await send("Emulation.setEmitTouchEventsForMouse", { enabled: true, configuration: "mobile" });
 			if (ua) await send("Emulation.setUserAgentOverride", { userAgent: ua });
 		},
-		// The page's thread on one CPU unless the URL says otherwise: the tests type
-		// through globalThis.kernel, which worker mode (the page's default) has not.
+		// The page's thread on one CPU unless the URL says otherwise: some tests use
+		// globalThis.kernel, which worker mode (the page's default) has not.
 		async goto(url) {
 			const u = new URL(url);
 			if (!u.searchParams.has("worker")) u.searchParams.set("worker", "0");
@@ -210,7 +210,7 @@ async function attachTarget(target, name, { shots } = {}) {
 			return page.screen();
 		},
 		/** Type into the guest's console. */
-		type: (s) => evaluate(`globalThis.kernel.sendInput(${JSON.stringify(s)})`),
+		type: (s) => evaluate(`globalThis.kernel ? kernel.sendInput(${JSON.stringify(s)}) : KW.vm.write(${JSON.stringify(s)})`),
 		/** Run a shell command; resolves with the text between its markers, its exit code and the time it took. */
 		async run(cmd, ms = 120000) {
 			const tag = `KW${++n}`;

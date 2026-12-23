@@ -144,8 +144,10 @@ RUN set -eu; \
  && export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=/src/test/skips.mjs --test-reporter-destination=stdout" \
  && UNKERNEL_SKIPS_OK='once, from the Debian suite|Ubuntu uses its stock shell' UNKERNEL_TEST_UBUNTU_PREFETCH=1 pnpm test:distro \
  && pnpm test:block
+# The guest's internet: the server's own relay (web/server/wisp.ts), as the
+# project's Wisp server takes pages of unkernel.dev only; or the one at KW_WISP.
 ARG KW_WISP=""
-RUN KW_LOCAL=1 KW_DEFAULT_DISTRO=ubuntu KW_WISP="$KW_WISP" KW_UBUNTU_APT_PROXY=1 NITRO_PRESET=node-server pnpm build:web
+RUN KW_LOCAL=1 KW_DEFAULT_DISTRO=ubuntu KW_WISP="$KW_WISP" KW_WISP_RELAY=1 KW_UBUNTU_APT_PROXY=1 NITRO_PRESET=node-server pnpm build:web
 
 
 FROM build AS checks
@@ -191,7 +193,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium \
  && rm -rf /var/lib/apt/lists/*
 RUN KW_DEFAULT_DISTRO=ubuntu node web/test/headless.mjs --only desktop,nojspi,fetch404,modfail,lowmem,term-find,term-resize,term-resume \
- && node web/test/net.mjs --only nonet \
+ && node web/test/net.mjs --only nonet,relay \
  && node web/test/data.mjs --mb 1 \
  && node .erofs-verification/browser.mjs \
  && echo 'SDK, web and headless checks passed' > /tmp/recheck-results.txt

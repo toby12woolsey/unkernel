@@ -20,6 +20,8 @@
 // KW_WISP=<url>[,<url>...]: the page's default Wisp servers (__KW_WISP__,
 // src/net.ts) instead of the project's, which refuses other origins; a
 // relative URL (/wisp/) is on the page's own origin.
+// KW_WISP_RELAY=1: the Node server carries the page's guest network itself,
+// with a relay at /wisp/ for its own pages (server/wisp.ts); not with KW_WISP.
 //
 // The guest GL renderer (virgl.mjs and virgl.wasm, only with the page's GL
 // option) and the Vulkan translator (kwvk-naga.wasm, only with the Vulkan
@@ -47,6 +49,7 @@
 //
 // Runtime settings (environment variables of the built Node server):
 //   PORT, HOST (NITRO_PORT, NITRO_HOST)  where it listens (default: port 3000, all interfaces)
+//   KW_WISP_RELAY=0  turns off the relay of a KW_WISP_RELAY=1 build
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -123,6 +126,7 @@ function licenses(bundled: BundledPackage[]): string {
 let output: { dir: string; publicDir: string; preset: string } | undefined;
 
 /** KW_WLAND_PKG: a local wland package for a build, and where that build goes. */
+const wispRelay = process.env.KW_WISP_RELAY === "1" && !process.env.KW_WISP;
 const wlandPkg = process.env.KW_WLAND_PKG ? path.resolve(import.meta.dirname, process.env.KW_WLAND_PKG) : undefined;
 const wlandLocal = path.join(import.meta.dirname, ".wland-local");
 
@@ -190,6 +194,7 @@ export default defineConfig({
 			name: "unkernel:build-info",
 			async config(_, { command }) {
 				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+				if (wispRelay) wisp.push("/wisp/");
 				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp),
 					__KW_UBUNTU_APT_PROXY__: JSON.stringify(process.env.KW_UBUNTU_APT_PROXY === "1"),
 					__KW_DEFAULT_DISTRO__: JSON.stringify(process.env.KW_DEFAULT_DISTRO || null) } };
@@ -273,8 +278,10 @@ export default defineConfig({
 				// The images on the Node server (the dev server answers them in
 				// kernelPlugin() before Nitro sees them; Vercel's CDN serves them).
 				{ route: "/distros/**", handler: "./server/distros.ts" },
+				...(wispRelay ? [{ route: "/wisp/**", handler: "./server/wisp.ts" }] : []),
 					...(process.env.KW_UBUNTU_APT_PROXY === "1" ? [{ route: "/_ubuntu-apt/**", handler: "./server/ubuntu-apt.ts" }] : []),
 			],
+			features: { websocket: wispRelay },
 			hooks: {
 				compiled(n) { output = { dir: n.options.output.dir, publicDir: n.options.output.publicDir, preset: n.options.preset }; },
 			},

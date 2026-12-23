@@ -641,7 +641,14 @@ deploying the page needs no kernel toolchain.
   which `net.ts` makes `DEFAULT_WISP_SERVERS`; a relative URL such as
   `/wisp/` is on the page's own origin, `ws:` or `wss:` as the page is
   `http:` or `https:`), or loaded with `?wisp=`, which overrides it.
-  Without `KW_WISP` the default is the project's server. Debian's route
+  Without `KW_WISP` the default is the project's server on unkernel.dev
+  and localhost, and none elsewhere. A build with `KW_WISP_RELAY=1` (the
+  Docker image) carries the network itself: `server/wisp.ts` answers
+  `/wisp/` with a relay (`server/wisp-relay.ts`) for pages of its own
+  origin, to public IPv4 addresses only (checked on the address it
+  connects to), without port 25 and UDP; `KW_WISP_RELAY=0` in the server's
+  environment turns it off. `web/test/net.mjs --only relay` checks such a
+  build, and the image build runs it. Debian's route
   (mirror.unkernel.dev/deb) answered another origin with
   `Access-Control-Allow-Origin: *` (2026-11-28), so apt needs no build
   setting of its own. A `ws://`

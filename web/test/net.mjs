@@ -4,8 +4,8 @@
 // Headless-Chromium test of the guest network in the page (Wisp), via the
 // DevTools protocol (no npm dependencies; see lib.mjs). Needs internet access.
 //
-//   node web/test/net.mjs [--dev] [--chrome path] [--only wisp,nonet]
-//        [--big URL] [--verbose]
+//   node web/test/net.mjs [--dev] [--chrome path] [--only wisp,nonet,relay]
+//        [--big URL] [--site URL] [--verbose]
 //
 // Runs against the built output (web/.output, `pnpm build:web` first), or
 // with --dev against the Vite dev server. The page is opened from
@@ -17,11 +17,16 @@
 //             (throughput), and an unresolvable name failing.
 //   nonet     ?wisp=0: the guest boots without a network device, and wget
 //             fails fast instead of hanging.
+//   relay     (not by default) a KW_WISP_RELAY=1 build: the page's guest reaches the internet
+//             (--site) through its own server, as a deployment outside unkernel.dev
+//             has to, and a page of another origin cannot use that server's relay.
+import { wispBackend } from "../../js/core/net-wisp.ts";
 import { PROMPT, opt, openPage, startServer } from "./lib.mjs";
 
 const only = opt("only", "wisp,nonet").split(",");
-if (only.some((name) => !["wisp", "nonet"].includes(name))) throw new Error("--only expects wisp or nonet");
+if (only.some((name) => !["wisp", "nonet", "relay"].includes(name))) throw new Error("--only expects wisp, nonet or relay");
 const big = opt("big", "http://cachefly.cachefly.net/50mb.test");
+const site = new URL(opt("site", "https://github.com/robots.txt"));
 
 async function withPage(env, fn, query = "") {
 	const port = 19000 + Math.floor(Math.random() * 1000);
@@ -31,7 +36,7 @@ async function withPage(env, fn, query = "") {
 		page = await openPage(`net-${port}`);
 		await page.goto(`http://127.0.0.1:${port}/?distro=alpine${query ? `&${query}` : ""}`);
 		await page.waitScreen(PROMPT, "shell prompt", 180000);
-		await fn({ run: page.run, hostLog: async () => page.consoleLines.join("\n") });
+		await fn({ port, run: page.run, hostLog: async () => page.consoleLines.join("\n") });
 		page.assertNoExceptions();
 	} finally {
 		try { await page?.close(); } finally { await server.kill(); }
@@ -81,6 +86,39 @@ if (only.includes("nonet")) await attempt("nonet", async () => {
 		const r = await run("wget -q -T 5 -O- http://example.com 2>&1", 60000);
 		check("wget fails fast without network", r.rc === 1 && r.secs < 20, `wget exit ${r.rc}: ${r.out} (${r.secs.toFixed(1)} s)`);
 	}, "wisp=0");
+});
+
+if (only.includes("relay")) await attempt("relay", async () => {
+	console.log("== the page's own relay");
+	/** How a WebSocket handshake with the relay ends, as a page of `origin`. */
+	const handshake = (port, origin) => new Promise((resolve) => {
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/wisp/`, { headers: { Origin: origin } });
+		ws.onopen = () => { ws.close(); resolve("open"); };
+		ws.onerror = () => resolve("refused");
+	});
+	await withPage({}, async ({ port, run, hostLog }) => {
+		const r = await run(`wget -T 20 -O /tmp/site '${site.href}' 2>&1 && test -s /tmp/site`, 60000);
+		check(`the guest fetches ${site.href}`, r.rc === 0, `${r.out.replace(/\n/g, " | ")} (${r.secs.toFixed(1)} s)`);
+		const used = (await hostLog()).match(/wisp connected: (\S+)/)?.[1] ?? "no relay";
+		check("through this server's relay", used === `ws://127.0.0.1:${port}/wisp/`, used);
+		const inside = await new Promise((resolve) => {
+			const relay = wispBackend(`ws://127.0.0.1:${port}/wisp/`, { headers: { Origin: `http://127.0.0.1:${port}` } });
+			relay.connect({ host: "127.0.0.1", port }, { onConnect() {}, onData() {}, onEnd() {}, onDrain() {},
+				onClose: (err) => { relay.close(); resolve(err?.message ?? "connected"); } });
+		});
+		check("not to the server's own network", /blocked by the proxy/.test(inside), inside);
+		const own = await handshake(port, `http://127.0.0.1:${port}`), other = await handshake(port, "https://other.example");
+		check("only its own page may use it", own === "open" && other === "refused", `own page: ${own}; another site: ${other}`);
+	});
+	// The page's default mode: the worker opens the relay's WebSocket.
+	await withPage({}, async ({ run }) => {
+		const r = await run(`wget -q -T 20 -O /tmp/site '${site.href}' 2>&1 && test -s /tmp/site`, 60000);
+		check(`the guest fetches ${site.href} in worker mode`, r.rc === 0, `${r.out} (${r.secs.toFixed(1)} s)`);
+	}, "worker=1");
+	await withPage({ KW_WISP_RELAY: "0" }, async ({ port, run }) => {
+		const r = await run(`wget -q -T 20 -O /dev/null '${site.href}' 2>&1`, 60000);
+		check("KW_WISP_RELAY=0 turns it off", r.rc !== 0 && await handshake(port, `http://127.0.0.1:${port}`) === "refused", r.out);
+	});
 });
 
 const ok = results.length > 0 && results.every(Boolean);
